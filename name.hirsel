@@ -1,0 +1,193 @@
+//! Case-preserving domain names in uncompressed length-prefixed form.
+pub opaque type Name: key + send {
+    wire: Bytes
+}
+
+pub type Error: key + send = Text | Short | Label | NameLength | Pointer | PointerLimit
+
+pub fn root() -> Name {
+    Name(wire: b"\x00")
+}
+
+pub fn wire_bytes(n: Name) -> View[Bytes] in n noalloc {
+    view n.wire
+}
+
+fn label_byte(b: u8) -> bool noalloc {
+    int.is_ascii_alpha(b) || int.is_ascii_digit(b) || b == b'-' || b == b'_'
+}
+
+/// Accept a final dot, root ".", service labels and decimal escapes for arbitrary octets.
+pub fn parse(text: String) -> Result[Name, Error] {
+    let data = string.as_bytes(text)
+    let n = list.len(data)
+    if n == 1 && data[0] == b'.' {
+        return Ok(root())
+    }
+    if n == 0 || n > 1016 {
+        return Error(Text)
+    }
+    let mut wire: Bytes = list.new()
+    let mut i = 0u64
+    while i < n {
+        let start = list.len(wire)
+        list.push(mut wire, 0u8)
+        while i < n && data[i] != b'.' {
+            let b = data[i]
+            i += 1
+            if label_byte(b) {
+                list.push(mut wire, b)
+            } else if b == b'\\' && i + 3 <= n {
+                let mut value = 0u16
+                for j in i .. i + 3 {
+                    if !int.is_ascii_digit(data[j]) {
+                        return Error(Text)
+                    }
+                    value = value * 10 + int.widen(data[j] - b'0')
+                }
+                if value > 255 {
+                    return Error(Text)
+                }
+                list.push(mut wire, int.truncate(value))
+                i += 3
+            } else {
+                return Error(Text)
+            }
+            if list.len(wire) - start > 64 {
+                return Error(Label)
+            }
+        }
+        let length = list.len(wire) - start - 1
+        if length == 0 {
+            return Error(Text)
+        }
+        if list.len(wire) > 254 {
+            return Error(NameLength)
+        }
+        wire[start] = int.truncate(length)
+        i += 1
+    }
+    list.push(mut wire, 0u8)
+    Ok(Name(wire: take wire))
+}
+
+pub fn normalize(n: Name) -> Name {
+    let mut wire = clone(n.wire)
+    for i in 0u64 .. list.len(wire) {
+        wire[i] = int.to_ascii_lower(wire[i])
+    }
+    Name(wire: take wire)
+}
+
+pub fn equal(a: Name, b: Name) -> bool noalloc {
+    std.http1.equal_ascii(a.wire, b.wire)
+}
+
+/// Appends the labels joined by '.', without the final dot, the root as ".".
+/// A byte outside letters, digits, '-' and '_' is written \DDD. Returns the
+/// bytes appended. Alloc: GROWTH of out. Cost: O(wire length).
+pub fn append_text(n: Name, mut out: String) -> u64 {
+    let before = string.byte_len(out)
+    if list.len(n.wire) <= 1 {
+        string.push(mut out, ".")
+        return string.byte_len(out) - before
+    }
+    let mut at = 0u64
+    while at < list.len(n.wire) && n.wire[at] != 0 {
+        if at != 0 {
+            string.push(mut out, ".")
+        }
+        let len: u64 = int.widen(n.wire[at])
+        for i in at + 1 .. at + 1 + len {
+            let b = n.wire[i]
+            if label_byte(b) {
+                if let Some(c) = char.from_u32(int.widen(b)) {
+                    string.push_char(mut out, c)
+                }
+            } else {
+                string.push(mut out, "\\")
+                string.push_uint(mut out, int.widen(b), 10, 3, '0')
+            }
+        }
+        at += 1 + len
+    }
+    string.byte_len(out) - before
+}
+
+/// Start a fresh index for each packet. Only complete earlier names can supply suffixes.
+pub opaque type Decoder {
+    labels: Map[u64, bool]
+}
+
+pub fn decoder() -> Decoder {
+    Decoder(labels: map.new())
+}
+
+/// Read one field within [at, end). Advance only past its in-place bytes.
+/// A jump lowers the read ceiling to the start of the current segment, so
+/// even a label that runs back into the pointer cannot create a loop.
+pub fn read(
+    mut d: Decoder,
+    packet: Bytes,
+    mut at: u64,
+    end: u64,
+    compressed: bool,
+) -> Result[Name, Error] {
+    if end > list.len(packet) || end > 65535 {
+        return Error(Short)
+    }
+    let mut ceiling = end
+    let mut segment = at
+    let mut pos = at
+    let mut next = at
+    let mut jumps = 0u64
+    let mut wire: Bytes = list.new()
+    loop {
+        if pos >= ceiling {
+            return Error(Short)
+        }
+        let size: u64 = int.widen(packet[pos])
+        if size >= 192 {
+            if pos + 2 > ceiling {
+                return Error(Short)
+            }
+            let target = ((size & 63) << 8) | int.widen(packet[pos + 1])
+            if !compressed || target >= segment || map.get(d.labels, target) == None {
+                return Error(Pointer)
+            }
+            if jumps == 0 {
+                next = pos + 2
+            }
+            jumps += 1
+            if jumps > 127 {
+                return Error(PointerLimit)
+            }
+            ceiling = segment
+            segment = target
+            pos = target
+        } else if size > 63 {
+            return Error(Label)
+        } else if size == 0 {
+            list.push(mut wire, 0u8)
+            if jumps == 0 {
+                next = pos + 1
+            }
+            break
+        } else {
+            if pos + size + 1 > ceiling {
+                return Error(Short)
+            }
+            if list.len(wire) + size + 2 > 255 {
+                return Error(NameLength)
+            }
+            list.append(mut wire, list.slice(packet, pos, pos + size + 1))
+            pos += size + 1
+        }
+    }
+    while at < next && at < 16384 {
+        map.insert(mut d.labels, at, true)
+        at += 1 + int.widen(packet[at])
+    }
+    at = next
+    Ok(Name(wire: take wire))
+}

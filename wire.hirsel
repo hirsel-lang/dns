@@ -1,0 +1,337 @@
+//! DNS packets. Flags include QR, the four opcode bits and the low RCODE nibble.
+pub const MAX_MESSAGE: u64 = 65535
+
+pub const QR: u16 = 0x8000
+
+pub const AA: u16 = 0x0400
+
+pub const TC: u16 = 0x0200
+
+pub const RD: u16 = 0x0100
+
+pub const RA: u16 = 0x0080
+
+pub const AD: u16 = 0x0020
+
+pub const CD: u16 = 0x0010
+
+pub type Error: key + send =
+    BadName(name.Error)
+    | Short
+    | TooLarge
+    | Counts
+    | RecordLength
+    | Trailing
+    | InvalidOpt
+    | InvalidService
+    | InvalidCaa
+    | TypedRecord
+
+pub type Question: key + send {
+    owner: name.Name,
+    kind: u16,
+    class: u16
+}
+
+pub type Message: key + send {
+    id: u16,
+    flags: u16,
+    questions: List[Question],
+    answers: List[Record],
+    authorities: List[Record],
+    additional: List[Record]
+}
+
+pub type Record: key + send {
+    owner: name.Name,
+    class: u16,
+    ttl: u32,
+    data: Rdata
+}
+
+pub type Field: key + send {
+    code: u16,
+    value: Bytes
+}
+
+pub type Service: key + send {
+    priority: u16,
+    target: name.Name,
+    params: List[Field]
+}
+
+pub type Rdata: key + send =
+    A(u32)
+    | Aaaa(u64, u64)
+    | Cname(name.Name)
+    | Ns(name.Name)
+    | Ptr(name.Name)
+    | Txt(List[Bytes])
+    | Mx(preference: u16, exchange: name.Name)
+    | Srv(priority: u16, weight: u16, port: u16, target: name.Name)
+    | Soa(
+        primary: name.Name,
+        mailbox: name.Name,
+        serial: u32,
+        refresh: u32,
+        retry: u32,
+        expire: u32,
+        minimum: u32,
+    )
+    | Caa(flags: u8, tag: Bytes, value: Bytes)
+    | Svcb(Service)
+    | Https(Service)
+    | Opt(List[Field])
+    | Opaque(kind: u16, data: Bytes)
+
+pub fn query(take owner: name.Name, kind: u16, id: u16) -> Message {
+    Message(
+        id,
+        flags: RD,
+        questions: [Question(owner: take owner, kind, class: 1)],
+        answers: [],
+        authorities: [],
+        additional: [],
+    )
+}
+
+pub fn opcode(m: Message) -> u16 noalloc {
+    (m.flags >> 11) & 15
+}
+
+/// Includes EDNS extended RCODE bits when an OPT is present.
+pub fn rcode(m: Message) -> u16 noalloc {
+    let low = m.flags & 15
+    for r in m.additional {
+        if let Opt(_) = view r.data {
+            let high: u16 = int.truncate(r.ttl >> 24)
+            return (high << 4) | low
+        }
+    }
+    low
+}
+
+/// OPT reuses CLASS as UDP size and TTL as extended RCODE, version and flags.
+pub fn edns(payload: u16, extended: u8, flags: u16, take options: List[Field]) -> Record {
+    let high: u32 = int.widen(extended)
+    Record(
+        owner: name.root(),
+        class: payload,
+        ttl: (high << 24) | int.widen(flags),
+        data: Opt(take options),
+    )
+}
+
+fn push_u16(mut out: Bytes, v: u16) {
+    list.push(mut out, int.truncate(v >> 8))
+    list.push(mut out, int.truncate(v))
+}
+
+fn push_u64(mut out: Bytes, v: u64) {
+    for i in 0u64 .. 8 {
+        list.push(mut out, int.truncate(v >> (56 - 8 * i)))
+    }
+}
+
+fn u16_at(m: Bytes, at: u64) -> u16 noalloc {
+    let hi: u16 = int.widen(m[at])
+    let lo: u16 = int.widen(m[at + 1])
+    (hi << 8) | lo
+}
+
+fn u32_at(m: Bytes, at: u64) -> u32 noalloc {
+    let mut v: u32 = 0
+    for i in at .. at + 4 {
+        let b: u32 = int.widen(m[i])
+        v = (v << 8) | b
+    }
+    v
+}
+
+fn u64_at(m: Bytes, at: u64) -> u64 noalloc {
+    let mut v: u64 = 0
+    for i in at .. at + 8 {
+        v = (v << 8) | int.widen(m[i])
+    }
+    v
+}
+
+fn push_u32(mut out: Bytes, v: u32) {
+    push_u16(mut out, int.truncate(v >> 16))
+    push_u16(mut out, int.truncate(v))
+}
+
+fn read_records(
+    packet: Bytes,
+    mut names: name.Decoder,
+    mut at: u64,
+    count: u64,
+    additional: bool,
+) -> Result[List[Record], Error] {
+    let mut records: List[Record] = list.with_capacity(count)
+    let mut opt = false
+    let n = list.len(packet)
+    for i in 0 .. count {
+        let start = at
+        let owner = name.read(mut names, packet, mut at, n, true) ?=> BadName
+        if n - at < 10 {
+            return Error(Short)
+        }
+        let kind = u16_at(packet, at)
+        let class = u16_at(packet, at + 2)
+        let ttl = u32_at(packet, at + 4)
+        let length: u64 = int.widen(u16_at(packet, at + 8))
+        if kind == 41 {
+            if opt || !additional || packet[start] != 0 || (ttl & 0x00ff0000) != 0 {
+                return Error(InvalidOpt)
+            }
+            opt = true
+        }
+        at += 10
+        let end = at + length
+        if end > n {
+            return Error(RecordLength)
+        }
+        let data = read_data(packet, mut names, kind, class, at, end)?
+        list.push(mut records, Record(owner: take owner, class, ttl, data: take data))
+        at = end
+    }
+    Ok(take records)
+}
+
+/// Decode exactly one DNS packet. Check minimum section sizes before allocating.
+pub fn decode(packet: Bytes) -> Result[Message, Error] {
+    let n = list.len(packet)
+    if n > MAX_MESSAGE {
+        return Error(TooLarge)
+    }
+    if n < 12 {
+        return Error(Short)
+    }
+    let q: u64 = int.widen(u16_at(packet, 4))
+    let a: u64 = int.widen(u16_at(packet, 6))
+    let ns: u64 = int.widen(u16_at(packet, 8))
+    let ar: u64 = int.widen(u16_at(packet, 10))
+    if 5 * q + 11 * (a + ns + ar) > n - 12 {
+        return Error(Counts)
+    }
+    let mut at = 12u64
+    let mut names = name.decoder()
+    let mut questions: List[Question] = list.with_capacity(q)
+    for i in 0 .. q {
+        let owner = name.read(mut names, packet, mut at, n, true) ?=> BadName
+        if n - at < 4 {
+            return Error(Short)
+        }
+        list.push(
+            mut questions,
+            Question(owner: take owner, kind: u16_at(packet, at), class: u16_at(packet, at + 2)),
+        )
+        at += 4
+    }
+    let answers = read_records(packet, mut names, mut at, a, false)?
+    let authorities = read_records(packet, mut names, mut at, ns, false)?
+    let additional = read_records(packet, mut names, mut at, ar, true)?
+    if at != n {
+        return Error(Trailing)
+    }
+    Ok(Message(
+        id: u16_at(packet, 0),
+        flags: u16_at(packet, 2),
+        questions: take questions,
+        answers: take answers,
+        authorities: take authorities,
+        additional: take additional,
+    ))
+}
+
+type Writer {
+    out: Bytes,
+    suffixes: Map[Bytes, u16],
+    compress: bool
+}
+
+// Use exact bytes as keys to preserve case. The first occurrence wins, so
+// each link in an emitted pointer chain contributes at least one label.
+fn write_name(mut w: Writer, n: name.Name) {
+    let labels = name.wire_bytes(n)
+    if !w.compress {
+        list.append(mut w.out, labels)
+        return
+    }
+    let mut at = 0u64
+    while labels[at] != 0 {
+        let suffix = list.slice(labels, at, list.len(labels))
+        if let Some(offset) = map.get(w.suffixes, suffix) {
+            push_u16(mut w.out, 0xc000 | offset)
+            return
+        }
+        if list.len(w.out) < 16384 {
+            map.insert(mut w.suffixes, clone(suffix), int.truncate(list.len(w.out)))
+        }
+        let end = at + 1 + int.widen(labels[at])
+        list.append(mut w.out, list.slice(labels, at, end))
+        at = end
+    }
+    list.push(mut w.out, 0u8)
+}
+
+fn write_records(mut w: Writer, records: List[Record], additional: bool) -> Result[(), Error] {
+    let mut opt = false
+    for r in records {
+        let code = kind(r.data)
+        if code == 41 {
+            if opt
+                || !additional
+                || list.len(name.wire_bytes(r.owner)) != 1
+                || (r.ttl & 0x00ff0000) != 0 {
+                return Error(InvalidOpt)
+            }
+            opt = true
+        }
+        write_name(mut w, r.owner)
+        push_u16(mut w.out, code)
+        push_u16(mut w.out, r.class)
+        push_u32(mut w.out, r.ttl)
+        let at = list.len(w.out)
+        push_u16(mut w.out, 0u16)
+        write_data(mut w, r.data, r.class)?
+        if list.len(w.out) > MAX_MESSAGE {
+            return Error(TooLarge)
+        }
+        let length = list.len(w.out) - at - 2
+        w.out[at] = int.truncate(length >> 8)
+        w.out[at + 1] = int.truncate(length)
+    }
+    Ok(())
+}
+
+/// Derive counts and RDLENGTHs, optionally compressing repeated suffixes.
+pub fn encode(m: Message, compress: bool) -> Result[Bytes, Error] {
+    let mut w = Writer(out: list.new(), suffixes: map.new(), compress)
+    push_u16(mut w.out, m.id)
+    push_u16(mut w.out, m.flags)
+    for count in [
+        list.len(m.questions),
+        list.len(m.answers),
+        list.len(m.authorities),
+        list.len(m.additional),
+    ] {
+        if count > 65535 {
+            return Error(Counts)
+        }
+        push_u16(mut w.out, int.truncate(count))
+    }
+    for q in m.questions {
+        write_name(mut w, q.owner)
+        push_u16(mut w.out, q.kind)
+        push_u16(mut w.out, q.class)
+        if list.len(w.out) > MAX_MESSAGE {
+            return Error(TooLarge)
+        }
+    }
+    write_records(mut w, m.answers, false)?
+    write_records(mut w, m.authorities, false)?
+    write_records(mut w, m.additional, true)?
+    Ok(replace(mut w.out, list.new()))
+}

@@ -1,0 +1,155 @@
+//! RFC 8484 framing only. The caller owns the HTTPS exchange and endpoint.
+pub type Error: key + send =
+    Dns(wire.Error)
+    | Direction
+    | Parameter
+    | ContentType
+    | Status(u16)
+    | Mismatch
+
+pub type Response: send {
+    status: u16,
+    content_type: Bytes,
+    max_age: u32,
+    body: Bytes
+}
+
+pub fn content_type() -> Bytes {
+    b"application/dns-message"
+}
+
+fn check_type(media: Bytes) -> Result[(), Error] {
+    if list.len(media) > 65535 {
+        return Error(ContentType)
+    }
+    let Ok(t) = std.media_type.parse(media) else {
+        return Error(ContentType)
+    }
+    if t.kind != b"application" || t.subtype != b"dns-message" {
+        return Error(ContentType)
+    }
+    Ok(())
+}
+
+/// A POST body is one DNS query, without a TCP length prefix.
+pub fn post(query: wire.Message) -> Result[Bytes, Error] {
+    if query.flags & wire.QR != 0 {
+        return Error(Direction)
+    }
+    let packet = wire.encode(query, true) ?=> Dns
+    Ok(take packet)
+}
+
+pub fn get(query: wire.Message) -> Result[String, Error] {
+    let packet = post(query)?
+    let mut out = string.from("?dns=")
+    std.base64.encode_url(mut out, packet, false)
+    Ok(take out)
+}
+
+fn request(packet: Bytes) -> Result[wire.Message, Error] {
+    let m = wire.decode(packet) ?=> Dns
+    if m.flags & wire.QR != 0 {
+        return Error(Direction)
+    }
+    Ok(take m)
+}
+
+pub fn parse_post(media: Bytes, body: Bytes) -> Result[wire.Message, Error] {
+    check_type(media)?
+    request(body)
+}
+
+/// Consume exactly the expansion of the URI template {?dns}.
+pub fn parse_get(query: String) -> Result[wire.Message, Error] {
+    let b = string.as_bytes(query)
+    if list.len(b) > 87385 || !std.list.starts_with(b, b"?dns=") || list.len(b) == 5 {
+        return Error(Parameter)
+    }
+    let mut packet: Bytes = list.new()
+    if !std.base64.decode_url(mut packet, list.slice(b, 5, list.len(b)), false) {
+        return Error(Parameter)
+    }
+    request(packet)
+}
+
+fn ttl(value: u32) -> u32 noalloc {
+    if value > 0x7fffffff {
+        0
+    } else {
+        value
+    }
+}
+
+/// Initial freshness in seconds. Negative replies use the smaller of the
+/// SOA TTL and MINIMUM. Truncated and transient failures are not cached.
+pub fn max_age(m: wire.Message) -> u32 noalloc {
+    let code = wire.rcode(m)
+    if m.flags & (wire.QR | wire.TC) != wire.QR || (code != 0 && code != 3) {
+        return 0
+    }
+    let mut age = 0x7fffffffu32
+    for r in m.answers {
+        if ttl(r.ttl) < age {
+            age = ttl(r.ttl)
+        }
+    }
+    if list.len(m.answers) > 0 && code == 0 {
+        return age
+    }
+    let mut found = false
+    for r in m.authorities {
+        if let Soa(minimum: minimum, ..) = view r.data {
+            found = true
+            if ttl(r.ttl) < age {
+                age = ttl(r.ttl)
+            }
+            if ttl(minimum) < age {
+                age = ttl(minimum)
+            }
+        }
+    }
+    if found {
+        age
+    } else {
+        0
+    }
+}
+
+pub fn response(m: wire.Message) -> Result[Response, Error] {
+    if m.flags & wire.QR == 0 {
+        return Error(Direction)
+    }
+    let body = wire.encode(m, true) ?=> Dns
+    Ok(Response(status: 200, content_type: content_type(), max_age: max_age(m), body: take body))
+}
+
+/// Require a successful HTTP response and matching DNS ID, opcode and questions.
+pub fn parse_response(
+    status: u16,
+    media: Bytes,
+    body: Bytes,
+    query: wire.Message,
+) -> Result[wire.Message, Error] {
+    if status < 200 || status >= 300 {
+        return Error(Status(status))
+    }
+    check_type(media)?
+    let m = wire.decode(body) ?=> Dns
+    if m.flags & wire.QR == 0 || query.flags & wire.QR != 0 {
+        return Error(Direction)
+    }
+    if m.id != query.id
+        || wire.opcode(m) != wire.opcode(query)
+        || list.len(m.questions) != list.len(query.questions) {
+        return Error(Mismatch)
+    }
+    for i in 0u64 .. list.len(m.questions) {
+        let q = view query.questions[i]
+        let a = view m.questions[i]
+        if q.kind != a.kind || q.class != a.class || !name.equal(q.owner, a.owner) {
+            return Error(Mismatch)
+        }
+    }
+    Ok(take m)
+}

@@ -1,0 +1,325 @@
+pub fn kind(data: Rdata) -> u16 noalloc {
+    match data {
+        A(_) => 1,
+        Ns(_) => 2,
+        Cname(_) => 5,
+        Soa(..) => 6,
+        Ptr(_) => 12,
+        Mx(..) => 15,
+        Txt(_) => 16,
+        Aaaa(_, _) => 28,
+        Srv(..) => 33,
+        Opt(_) => 41,
+        Svcb(_) => 64,
+        Https(_) => 65,
+        Caa(..) => 257,
+        Opaque(kind: code, data: _) => code,
+    }
+}
+
+fn typed(code: u16, class: u16) -> bool noalloc {
+    match code {
+        1 | 28 => class == 1,
+        2 | 5 | 6 | 12 | 15 | 16 | 33 | 41 | 64 | 65 | 257 => true,
+        _ => false,
+    }
+}
+
+fn caa_tag(tag: Bytes) -> bool noalloc {
+    if list.len(tag) == 0 || list.len(tag) > 255 {
+        return false
+    }
+    for b in tag {
+        if !int.is_ascii_alpha(b) && !int.is_ascii_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_alpn(data: Bytes) -> bool noalloc {
+    let mut at = 0u64
+    while at < list.len(data) {
+        if data[at] == 0 {
+            return false
+        }
+        at += 1 + int.widen(data[at])
+    }
+    at != 0 && at == list.len(data)
+}
+
+// Check the mandatory list with a single merge over the sorted parameter keys.
+fn check_service(s: Service) -> Result[(), Error] {
+    if list.len(s.params) > 16383 {
+        return Error(TooLarge)
+    }
+    let mut previous = 0u16
+    let mut total = 0u64
+    let mut alpn = false
+    for i in 0u64 .. list.len(s.params) {
+        let p = view s.params[i]
+        let n = list.len(p.value)
+        if n > MAX_MESSAGE || total + n + 4 > MAX_MESSAGE {
+            return Error(TooLarge)
+        }
+        total += n + 4
+        if (i > 0 && p.code <= previous) || p.code == 65535 {
+            return Error(InvalidService)
+        }
+        previous = p.code
+        match p.code {
+            0 => {
+                if n == 0 || n % 2 != 0 {
+                    return Error(InvalidService)
+                }
+                let mut at = 0u64
+                let mut j = 1u64
+                while at < n {
+                    let key = u16_at(p.value, at)
+                    while j < list.len(s.params) && s.params[j].code < key {
+                        j += 1
+                    }
+                    if j == list.len(s.params) || s.params[j].code != key {
+                        return Error(InvalidService)
+                    }
+                    j += 1
+                    at += 2
+                }
+            },
+            1 => {
+                if !valid_alpn(p.value) {
+                    return Error(InvalidService)
+                }
+                alpn = true
+            },
+            2 if n != 0 || !alpn => return Error(InvalidService),
+            3 if n != 2 => return Error(InvalidService),
+            4 if n == 0 || n % 4 != 0 => return Error(InvalidService),
+            6 if n == 0 || n % 16 != 0 => return Error(InvalidService),
+            8 if n != 0 => return Error(InvalidService),
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+fn read_fields(m: Bytes, start: u64, end: u64) -> Result[List[Field], Error] {
+    let mut at = start
+    let mut fields: List[Field] = list.new()
+    while at < end {
+        if end - at < 4 {
+            return Error(RecordLength)
+        }
+        let code = u16_at(m, at)
+        let n: u64 = int.widen(u16_at(m, at + 2))
+        at += 4
+        if n > end - at {
+            return Error(RecordLength)
+        }
+        list.push(mut fields, Field(code, value: clone(list.slice(m, at, at + n))))
+        at += n
+    }
+    Ok(take fields)
+}
+
+fn read_data(
+    m: Bytes,
+    mut names: name.Decoder,
+    code: u16,
+    class: u16,
+    start: u64,
+    end: u64,
+) -> Result[Rdata, Error] {
+    if !typed(code, class) {
+        return Ok(Opaque(kind: code, data: clone(list.slice(m, start, end))))
+    }
+    let n = end - start
+    let mut at = start
+    match code {
+        1 if n == 4 => Ok(A(u32_at(m, start))),
+        28 if n == 16 => Ok(Aaaa(u64_at(m, start), u64_at(m, start + 8))),
+        2 | 5 | 12 | 15 | 33 => {
+            let prefix: u64 = match code {
+                15 => 2,
+                33 => 6,
+                _ => 0,
+            }
+            if n <= prefix {
+                return Error(RecordLength)
+            }
+            at += prefix
+            let target = name.read(mut names, m, mut at, end, code != 33) ?=> BadName
+            if at != end {
+                return Error(RecordLength)
+            }
+            Ok(
+                match code {
+                    2 => Ns(take target),
+                    5 => Cname(take target),
+                    12 => Ptr(take target),
+                    15 => Mx(preference: u16_at(m, start), exchange: take target),
+                    _ => Srv(
+                        priority: u16_at(m, start),
+                        weight: u16_at(m, start + 2),
+                        port: u16_at(m, start + 4),
+                        target: take target,
+                    ),
+                },
+            )
+        },
+        6 => {
+            let primary = name.read(mut names, m, mut at, end, true) ?=> BadName
+            let mailbox = name.read(mut names, m, mut at, end, true) ?=> BadName
+            if end - at != 20 {
+                return Error(RecordLength)
+            }
+            Ok(Soa(
+                primary: take primary,
+                mailbox: take mailbox,
+                serial: u32_at(m, at),
+                refresh: u32_at(m, at + 4),
+                retry: u32_at(m, at + 8),
+                expire: u32_at(m, at + 12),
+                minimum: u32_at(m, at + 16),
+            ))
+        },
+        16 if n > 0 => {
+            let mut strings: List[Bytes] = list.new()
+            while at < end {
+                let size: u64 = int.widen(m[at])
+                at += 1
+                if size > end - at {
+                    return Error(RecordLength)
+                }
+                list.push(mut strings, clone(list.slice(m, at, at + size)))
+                at += size
+            }
+            Ok(Txt(take strings))
+        },
+        41 => Ok(Opt(read_fields(m, at, end)?)),
+        64 | 65 if n >= 3 => {
+            at += 2
+            let target = name.read(mut names, m, mut at, end, false) ?=> BadName
+            let service = Service(
+                priority: u16_at(m, start),
+                target: take target,
+                params: read_fields(m, at, end)?,
+            )
+            check_service(service)?
+            if code == 64 {
+                Ok(Svcb(take service))
+            } else {
+                Ok(Https(take service))
+            }
+        },
+        257 if n >= 2 => {
+            let size: u64 = int.widen(m[start + 1])
+            at += 2
+            if size > end - at || !caa_tag(list.slice(m, at, at + size)) {
+                return Error(InvalidCaa)
+            }
+            Ok(Caa(
+                flags: m[start],
+                tag: clone(list.slice(m, at, at + size)),
+                value: clone(list.slice(m, at + size, end)),
+            ))
+        },
+        _ => Error(RecordLength),
+    }
+}
+
+fn append(mut out: Bytes, data: Bytes) -> Result[(), Error] {
+    if list.len(data) > MAX_MESSAGE || list.len(out) + list.len(data) > MAX_MESSAGE {
+        return Error(TooLarge)
+    }
+    list.append(mut out, data)
+    Ok(())
+}
+
+fn write_fields(mut out: Bytes, fields: List[Field]) -> Result[(), Error] {
+    for f in fields {
+        push_u16(mut out, f.code)
+        push_u16(mut out, int.truncate(list.len(f.value)))
+        append(mut out, f.value)?
+    }
+    Ok(())
+}
+
+fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
+    match data {
+        Opaque(kind: code, data: raw) => {
+            if typed(code, class) {
+                return Error(TypedRecord)
+            }
+            return append(mut w.out, raw)
+        },
+        _ => if !typed(kind(data), class) {
+            return Error(TypedRecord)
+        },
+    }
+    match data {
+        A(v) => push_u32(mut w.out, v),
+        Aaaa(hi, lo) => {
+            push_u64(mut w.out, hi)
+            push_u64(mut w.out, lo)
+        },
+        Ns(target) | Cname(target) | Ptr(target) => write_name(mut w, target),
+        Mx(preference: p, exchange: target) => {
+            push_u16(mut w.out, p)
+            write_name(mut w, target)
+        },
+        Srv(priority: p, weight: weight, port: port, target: target) => {
+            push_u16(mut w.out, p)
+            push_u16(mut w.out, weight)
+            push_u16(mut w.out, port)
+            list.append(mut w.out, name.wire_bytes(target))
+        },
+        Soa(
+            primary: server,
+            mailbox: mailbox,
+            serial: serial,
+            refresh: refresh,
+            retry: retry,
+            expire: expire,
+            minimum: minimum,
+        ) => {
+            write_name(mut w, server)
+            write_name(mut w, mailbox)
+            push_u32(mut w.out, serial)
+            push_u32(mut w.out, refresh)
+            push_u32(mut w.out, retry)
+            push_u32(mut w.out, expire)
+            push_u32(mut w.out, minimum)
+        },
+        Txt(strings) => {
+            if list.len(strings) == 0 {
+                return Error(RecordLength)
+            }
+            for s in strings {
+                if list.len(s) > 255 {
+                    return Error(RecordLength)
+                }
+                list.push(mut w.out, int.truncate(list.len(s)))
+                append(mut w.out, s)?
+            }
+        },
+        Caa(flags: flags, tag: tag, value: value) => {
+            if !caa_tag(tag) {
+                return Error(InvalidCaa)
+            }
+            list.push(mut w.out, flags)
+            list.push(mut w.out, int.truncate(list.len(tag)))
+            list.append(mut w.out, tag)
+            append(mut w.out, value)?
+        },
+        Svcb(s) | Https(s) => {
+            check_service(s)?
+            push_u16(mut w.out, s.priority)
+            list.append(mut w.out, name.wire_bytes(s.target))
+            write_fields(mut w.out, s.params)?
+        },
+        Opt(fields) => write_fields(mut w.out, fields)?,
+        Opaque(..) => (),
+    }
+    Ok(())
+}

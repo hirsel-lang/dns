@@ -1,0 +1,483 @@
+fn domain(s: String) -> name.Name {
+    let Ok(take n) = name.parse(s) else {
+        fail("bad fixture name")
+    }
+    take n
+}
+
+fn hex(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    if !std.hex.decode(mut out, string.as_bytes(s)) {
+        fail("bad fixture hex")
+    }
+    take out
+}
+
+fn answer(take data: wire.Rdata, ttl: u32) -> wire.Record {
+    wire.Record(owner: domain("example.org"), class: 1, ttl, data: take data)
+}
+
+fn reply() -> wire.Message {
+    let mut m = wire.query(domain("example.org"), 1, 0x1234)
+    m.flags = 0x8180
+    take m
+}
+
+@test
+fn name_text_and_wire_boundaries() -> Result[(), String] {
+    let mixed = domain("_Foo.Example.")
+    let lower = domain("_foo.example")
+    if !name.equal(mixed, lower)
+        || name.normalize(mixed) != lower
+        || name.wire_bytes(mixed) != b"\x04_Foo\x07Example\x00" {
+        return Error("case or absolute form")
+    }
+    let mut text = string.new()
+    let _ = name.append_text(domain("www\\046this.is.\\131an.example.org."), mut text)
+    if text != "www\\046this.is.\\131an.example.org" || name.wire_bytes(domain(".")) != b"\x00" {
+        return Error("escaped octet or root")
+    }
+    for bad in ["", "..", ".a", "foo..bar", "a..", "a b", "\\256", "\\11", "\\00x"] {
+        if let Ok(_) = name.parse(bad) {
+            return Error("invalid name accepted")
+        }
+    }
+    let mut label = string.new()
+    string.push_fill(mut label, 'x', 63)
+    let mut long = string.new()
+    for i in 0u64 .. 3 {
+        string.push(mut long, label)
+        string.push(mut long, ".")
+    }
+    string.push_fill(mut long, 'a', 61)
+    let n = domain(long)
+    if list.len(name.wire_bytes(n)) != 255 {
+        return Error("maximum name")
+    }
+    string.push(mut label, "x")
+    string.push(mut long, "a")
+    if name.parse(label) != Error(Label) || name.parse(long) != Error(NameLength) {
+        return Error("wire limits")
+    }
+    let mut packet = clone(name.wire_bytes(n))
+    list.append(mut packet, b"\x01z\xc0\x00")
+    let mut d = name.decoder()
+    let mut at = 0u64
+    if name.read(mut d, packet, mut at, 255, true) != Ok(n)
+        || name.read(mut d, packet, mut at, 259, true) != Error(NameLength) {
+        return Error("expanded name length")
+    }
+    Ok(())
+}
+
+@test
+fn rfc1035_compressed_names() -> Result[(), String] {
+    let mut packet = std.list.filled(20, 0u8)
+    list.append(mut packet, b"\x01F\x03ISI\x04ARPA\x00")
+    list.append(mut packet, std.list.filled(8, 0u8))
+    list.append(mut packet, b"\x03FOO\xc0\x14")
+    list.append(mut packet, std.list.filled(18, 0u8))
+    list.append(mut packet, b"\xc0\x1a")
+    list.append(mut packet, std.list.filled(27, 0u8))
+    let mut d = name.decoder()
+    let mut at = 20u64
+    if name.read(mut d, packet, mut at, 32, true) != Ok(domain("F.ISI.ARPA")) || at != 32 {
+        return Error("first occurrence")
+    }
+    at = 40
+    if name.read(mut d, packet, mut at, 46, true) != Ok(domain("FOO.F.ISI.ARPA")) || at != 46 {
+        return Error("label then pointer")
+    }
+    at = 64
+    if name.read(mut d, packet, mut at, 66, true) != Ok(domain("ARPA")) || at != 66 {
+        return Error("suffix")
+    }
+    at = 92
+    if name.read(mut d, packet, mut at, 93, true) != Ok(name.root()) || at != 93 {
+        return Error("root")
+    }
+    Ok(())
+}
+
+@test
+fn truncated_reserved_and_cyclic_names() -> Result[(), String] {
+    for bad in [
+        b"\x07example\x03",
+        b"\x07example\x03com",
+        b"\xc0",
+        b"\xc0\x00",
+        b"\x03foo\x03bar\x07example\xc0\x04",
+        b"\x02\xc0\xff\xc0\x01",
+        b"\x07example\x80",
+        b"\x07example\x40",
+        b"\xc0\x02\xc0\x00",
+    ] {
+        let mut d = name.decoder()
+        let mut at = 0u64
+        if let Ok(_) = name.read(mut d, bad, mut at, list.len(bad), true) {
+            return Error("accepted bad label or jump")
+        }
+    }
+    let mut packet: Bytes = b"\x00"
+    let mut d = name.decoder()
+    let mut at = 0u64
+    for i in 0u64 .. 128 {
+        if name.read(mut d, packet, mut at, list.len(packet), true) != Ok(name.root()) {
+            return Error("short chain rejected")
+        }
+        list.push(mut packet, 0xc0u8)
+        list.push(
+            mut packet,
+            int.truncate(
+                if i == 0 {
+                    0u64
+                } else {
+                    at - 2
+                },
+            ),
+        )
+    }
+    if name.read(mut d, packet, mut at, list.len(packet), true) != Error(PointerLimit) {
+        return Error("pointer budget")
+    }
+    Ok(())
+}
+
+@test
+fn rfc8484_request_examples() -> Result[(), String] {
+    let q = wire.query(domain("www.example.com"), 1, 0)
+    let body = hex("00000100000100000000000003777777076578616d706c6503636f6d0000010001")
+    let get = "?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB"
+    if doh.post(q) != Ok(clone(body))
+        || doh.get(q) != Ok(clone(get))
+        || doh.parse_get(get) != Ok(clone(q))
+        || doh.parse_post(b"Application/DNS-Message", body) != Ok(q) {
+        return Error("33-byte query")
+    }
+    let large = wire.query(
+        domain("a.62characterlabel-makes-base64url-distinct-from-standard-base64.example.com"),
+        1,
+        0,
+    )
+    let url =
+        "?dns=AAABAAABAAAAAAAAAWE-NjJjaGFyYWN0ZXJsYWJlbC1tYWtlcy1iYXNlNjR1cmwtZGlzdGluY3QtZnJvbS1zdGFuZGFyZC1iYXNlNjQHZXhhbXBsZQNjb20AAAEAAQ"
+    if doh.get(large) != Ok(clone(url)) || doh.parse_get(url) != Ok(large) {
+        return Error("94-byte query")
+    }
+    Ok(())
+}
+
+fn one_rr(suffix: String) -> Bytes {
+    let mut m = hex("123481800001000100000000076578616d706c65036f72670000010001c00c")
+    list.append(mut m, hex(suffix))
+    take m
+}
+
+fn verify_rr(take data: wire.Rdata, suffix: String) -> Result[(), String] {
+    let mut m = reply()
+    list.push(mut m.answers, answer(take data, 60))
+    let fixture = one_rr(suffix)
+    if wire.encode(m, true) != Ok(clone(fixture)) || wire.decode(fixture) != Ok(m) {
+        return Error(string.from(suffix))
+    }
+    for end in 0u64 .. list.len(fixture) {
+        if let Ok(_) = wire.decode(list.slice(fixture, 0, end)) {
+            return Error("accepted a proper prefix of a DNS answer")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn addresses_aliases_mail_service_and_text() -> Result[(), String] {
+    verify_rr(A(0xc0000201), "000100010000003c0004c0000201")?
+    verify_rr(Aaaa(0x20010db800000000, 1), "001c00010000003c001020010db8000000000000000000000001")?
+    verify_rr(Ns(domain("ns.example.org")), "000200010000003c0005026e73c00c")?
+    verify_rr(Cname(domain("a.example.org")), "000500010000003c00040161c00c")?
+    verify_rr(Ptr(domain("example.org")), "000c00010000003c0002c00c")?
+    verify_rr(
+        Mx(preference: 10, exchange: domain("mx.example.org")),
+        "000f00010000003c0007000a026d78c00c",
+    )?
+    verify_rr(Txt([b"a", b"", b"\x00\xff"]), "001000010000003c00060161000200ff")?
+    verify_rr(
+        Srv(priority: 1, weight: 2, port: 443, target: domain("example.org")),
+        "002100010000003c00130001000201bb076578616d706c65036f726700",
+    )?
+    verify_rr(
+        Caa(flags: 128, tag: b"issue", value: b"ca.test"),
+        "010100010000003c000e8005697373756563612e74657374",
+    )?
+    verify_rr(Opaque(kind: 65280, data: b"\xc0\xff"), "ff0000010000003c0002c0ff")
+}
+
+fn soa() -> wire.Rdata {
+    Soa(
+        primary: domain("ns.example.org"),
+        mailbox: domain("host.example.org"),
+        serial: 0xffffffff,
+        refresh: 3600,
+        retry: 60,
+        expire: 86400,
+        minimum: 30,
+    )
+}
+
+@test
+fn soa_and_negative_cache() -> Result[(), String] {
+    verify_rr(
+        soa(),
+        "000600010000003c0020026e73c00c04686f7374c00cffffffff00000e100000003c000151800000001e",
+    )?
+    let mut m = reply()
+    m.flags = 0x8183
+    if doh.max_age(m) != 0 {
+        return Error("empty negative cached")
+    }
+    list.push(mut m.authorities, answer(soa(), 90))
+    let r = doh.response(m) ?=> |_| "no negative response"
+    if r.status != 200 || r.max_age != 30 || r.content_type != b"application/dns-message" {
+        return Error("NXDOMAIN response framing")
+    }
+    let q = wire.query(domain("EXAMPLE.ORG"), 1, 0x1234)
+    if doh.parse_response(203, r.content_type, r.body, q) != Ok(clone(m)) {
+        return Error("NXDOMAIN case-insensitive match")
+    }
+    m.authorities[0].ttl = 20
+    if doh.max_age(m) != 20 {
+        return Error("SOA TTL smaller than MINIMUM")
+    }
+    Ok(())
+}
+
+@test
+fn svcb_and_https_parameters() -> Result[(), String] {
+    let s = wire.Service(
+        priority: 1,
+        target: name.root(),
+        params: [
+            wire.Field(code: 0, value: b"\x00\x01\xfd\xe8"),
+            wire.Field(code: 1, value: b"\x02h2\x03h2c"),
+            wire.Field(code: 2, value: b""),
+            wire.Field(code: 3, value: b"\x01\xf3"),
+            wire.Field(code: 65000, value: b"4 3"),
+        ],
+    )
+    verify_rr(
+        Svcb(take s),
+        "004000010000003c0027000100000000040001fde80001000702683203683263000200000003000201f3fde80003342033",
+    )?
+    verify_rr(
+        Https(wire.Service(priority: 0, target: domain("example.org"), params: [])),
+        "004100010000003c000f0000076578616d706c65036f726700",
+    )
+}
+
+@test
+fn bad_service_parameters() -> Result[(), String] {
+    for suffix in [
+        "004000010000003c000a00010000010003030000",
+        "004000010000003c00080001000002000100",
+        "004000010000003c000700010000030000",
+        "004000010000003c000a00010000040003000000",
+        "004000010000003c000a00010000060003000000",
+        "004000010000003c00080001000008000100",
+        "004000010000003c0009000100000000020003",
+        "004000010000003c000b000100fde80000fde80000",
+        "004100010000003c000b000100fde90000fde80000",
+    ] {
+        if wire.decode(one_rr(suffix)) != Error(InvalidService) {
+            return Error(string.from(suffix))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn extended_rcode_and_options() -> Result[(), String] {
+    let mut m = reply()
+    m.flags = 0x99a3
+    let opt = wire.edns(1232, 1, 0x8000, [wire.Field(code: 12, value: b"\x00\x00")])
+    list.push(mut m.additional, clone(opt))
+    let packet = hex(
+        "123499a30001000000000001076578616d706c65036f7267000001000100002904d0010080000006000c00020000",
+    )
+    if wire.rcode(m) != 19
+        || wire.opcode(m) != 3
+        || wire.decode(packet) != Ok(clone(m))
+        || wire.encode(m, true) != Ok(packet) {
+        return Error("EDNS header or option")
+    }
+    list.push(mut m.additional, clone(opt))
+    if wire.encode(m, true) != Error(InvalidOpt) {
+        return Error("duplicate OPT")
+    }
+    list.clear(mut m.additional)
+    list.push(mut m.answers, take opt)
+    if wire.encode(m, true) != Error(InvalidOpt) {
+        return Error("misplaced OPT")
+    }
+    for bad in [
+        "00000000000000000000000200002910000000000000000000291000000000000000",
+        "0000000000000001000000000000291000000000000000",
+        "00000000000000000000000101610000291000000000000000",
+        "0000000000000000000000010000291000000100000000",
+    ] {
+        if wire.decode(hex(bad)) != Error(InvalidOpt) {
+            return Error("bad OPT position, owner, version or count")
+        }
+    }
+    if wire.decode(hex("000000000000000000000001000029100000000000000400010001"))
+        != Error(RecordLength) {
+        return Error("OPT option length")
+    }
+    Ok(())
+}
+
+@test
+fn malformed_records_and_counts() -> Result[(), String] {
+    for s in [
+        "000100010000003c0003010203",
+        "000100010000003c000501020304",
+        "001c00010000003c0004ffffffff",
+        "001000010000003c0000",
+        "001000010000003c00020361",
+        "000500010000003c0003000000",
+        "000600010000003c00020000",
+        "000f00010000003c00020001",
+        "004000010000003c000700010000010001",
+    ] {
+        if wire.decode(one_rr(s)) != Error(RecordLength) {
+            return Error(string.from(s))
+        }
+    }
+    for s in [
+        "000500010000003c0002c000",
+        "000500010000003c0002c00d",
+        "000500010000003c0002c029",
+        "000500010000003c0002c02a",
+        "002100010000003c00080001000201bbc00c",
+        "004100010000003c00040001c00c",
+    ] {
+        if wire.decode(one_rr(s)) != Error(BadName(Pointer)) {
+            return Error("accepted forbidden compression")
+        }
+    }
+    if wire.decode(one_rr("010100010000003c000300012d")) != Error(InvalidCaa)
+        || wire.decode(one_rr("000500010000003c0001c0ff")) != Error(BadName(Short))
+        || wire.decode(hex("00000000ffffffffffffffff")) != Error(Counts)
+        || wire.decode(hex("000000000000000000000000ff")) != Error(Trailing) {
+        return Error("bad tag, field boundary, counts or trailing byte")
+    }
+    Ok(())
+}
+
+@test
+fn encoder_bounds_and_opaque_types() -> Result[(), String] {
+    let mut m = reply()
+    list.push(mut m.answers, answer(Txt([]), 30))
+    if wire.encode(m, true) != Error(RecordLength) {
+        return Error("empty TXT")
+    }
+    m.answers[0].data = Txt([std.list.filled(256, 1u8)])
+    if wire.encode(m, true) != Error(RecordLength) {
+        return Error("overlong TXT")
+    }
+    m.answers[0].data = Opaque(kind: 1, data: b"bad")
+    if wire.encode(m, true) != Error(TypedRecord) {
+        return Error("opaque bypass of typed encoding")
+    }
+    m.answers[0].data = Opaque(kind: 65000, data: std.list.filled(65494, 0x55u8))
+    let mut b = wire.encode(m, true) ?=> |_| "65535-byte packet refused"
+    if list.len(b) != 65535 || b[39] != 0xff || b[40] != 0xd6 || wire.decode(b) != Ok(clone(m)) {
+        return Error("maximum packet length")
+    }
+    list.push(mut b, 0u8)
+    if wire.decode(b) != Error(TooLarge) || wire.encode(m, false) != Error(TooLarge) {
+        return Error("oversize packet")
+    }
+    Ok(())
+}
+
+@test
+fn multiple_questions_and_suffix_chain() -> Result[(), String] {
+    let mut m = wire.query(domain("a"), 2, 0)
+    list.push(mut m.questions, wire.Question(owner: domain("b.a"), kind: 28, class: 1))
+    let expected = hex("000001000002000000000000016100000200010162c00c001c0001")
+    if wire.encode(m, true) != Ok(clone(expected)) || wire.decode(expected) != Ok(clone(m)) {
+        return Error("second question")
+    }
+    let mut text = string.new()
+    for i in 0u64 .. 127 {
+        string.push(mut text, "a.")
+        list.push(
+            mut m.answers,
+            wire.Record(owner: domain(text), class: 1, ttl: 30, data: Ns(domain("example.org"))),
+        )
+    }
+    let compressed = wire.encode(m, true) ?=> |_| "compression failed"
+    let plain = wire.encode(m, false) ?=> |_| "plain encoding failed"
+    if list.len(compressed) * 5 >= list.len(plain)
+        || wire.decode(compressed) != Ok(clone(m))
+        || wire.decode(plain) != Ok(m) {
+        return Error("nested suffix compression")
+    }
+    Ok(())
+}
+
+@test
+fn doh_response_matching_and_freshness() -> Result[(), String] {
+    let mut m = reply()
+    list.push(mut m.answers, answer(A(1), 600))
+    list.push(mut m.answers, answer(A(2), 30))
+    list.push(mut m.answers, answer(A(3), 300))
+    list.push(mut m.additional, answer(A(4), 1))
+    let r = doh.response(m) ?=> |_| "response encoding"
+    let q = wire.query(domain("example.org"), 1, 0x1234)
+    if r.max_age != 30 || doh.parse_response(200, doh.content_type(), r.body, q) != Ok(clone(m)) {
+        return Error("minimum Answer TTL")
+    }
+    let wrong = wire.query(domain("example.org"), 28, 0x1234)
+    if doh.parse_response(200, doh.content_type(), r.body, wrong) != Error(Mismatch)
+        || doh.parse_response(502, b"text/plain", b"", q) != Error(Status(502))
+        || doh.parse_response(200, b"text/plain", r.body, q) != Error(ContentType)
+        || doh.parse_post(doh.content_type(), r.body) != Error(Direction)
+        || doh.post(m) != Error(Direction) {
+        return Error("DoH match, status, media or direction")
+    }
+    m.flags |= wire.TC
+    if doh.max_age(m) != 0 {
+        return Error("truncated response cached")
+    }
+    m.flags = 0x8182
+    let failure = doh.response(m) ?=> |_| "SERVFAIL rejected"
+    if failure.status != 200 || failure.max_age != 0 {
+        return Error("SERVFAIL HTTP status or TTL")
+    }
+    Ok(())
+}
+
+@test
+fn doh_malformed_requests() -> Result[(), String] {
+    for s in [
+        "",
+        "?dns=",
+        "dns=AAAA",
+        "?dns=AA==",
+        "?dns=+",
+        "?dns=AB",
+        "?dns=AA/A",
+        "?dns=AAAA&dns=AAAA",
+        "?dns=AA AB",
+    ] {
+        if doh.parse_get(s) != Error(Parameter) {
+            return Error("noncanonical base64url or parameter")
+        }
+    }
+    if doh.parse_get("?dns=AAAA") != Error(Dns(Short))
+        || doh.parse_post(b"application/dns-messagex", b"") != Error(ContentType)
+        || doh.parse_post(doh.content_type(), std.list.filled(65536, 0u8)) != Error(Dns(TooLarge)) {
+        return Error("malformed DoH message")
+    }
+    Ok(())
+}
