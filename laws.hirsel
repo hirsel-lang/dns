@@ -481,3 +481,106 @@ fn doh_malformed_requests() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+fn rfc9460_service_binding_vectors() -> Result[(), String] {
+    verify_rr(
+        Https(wire.Service(priority: 0, target: domain("foo.example.com"), params: [])),
+        "004100010000003c0013000003666f6f076578616d706c6503636f6d00",
+    )?
+    verify_rr(
+        Svcb(wire.Service(priority: 1, target: domain("."), params: [])),
+        "004000010000003c0003000100",
+    )?
+    verify_rr(
+        Svcb(wire.Service(
+            priority: 16,
+            target: domain("foo.example.com"),
+            params: [wire.Field(code: 3, value: hex("0035"))],
+        )),
+        "004000010000003c0019001003666f6f076578616d706c6503636f6d00000300020035",
+    )?
+    verify_rr(
+        Svcb(wire.Service(
+            priority: 1,
+            target: domain("foo.example.com"),
+            params: [wire.Field(code: 667, value: hex("68656c6c6f"))],
+        )),
+        "004000010000003c001c000103666f6f076578616d706c6503636f6d00029b000568656c6c6f",
+    )?
+    verify_rr(
+        Svcb(wire.Service(
+            priority: 1,
+            target: domain("foo.example.com"),
+            params: [wire.Field(code: 667, value: hex("68656c6c6fd2716f6f"))],
+        )),
+        "004000010000003c0020000103666f6f076578616d706c6503636f6d00029b000968656c6c6fd2716f6f",
+    )?
+    verify_rr(
+        Svcb(wire.Service(
+            priority: 1,
+            target: domain("foo.example.com"),
+            params: [
+                wire.Field(
+                    code: 6,
+                    value: hex("20010db800000000000000000000000120010db8000000000000000000530001"),
+                ),
+            ],
+        )),
+        "004000010000003c0037000103666f6f076578616d706c6503636f6d000006002020010db800000000000000000000000120010db8000000000000000000530001",
+    )?
+    verify_rr(
+        Svcb(wire.Service(
+            priority: 1,
+            target: domain("example.com"),
+            params: [wire.Field(code: 6, value: hex("20010db80122034400000000c0000221"))],
+        )),
+        "004000010000003c00230001076578616d706c6503636f6d000006001020010db80122034400000000c0000221",
+    )?
+    verify_rr(
+        Svcb(wire.Service(
+            priority: 16,
+            target: domain("foo.example.org"),
+            params: [
+                wire.Field(code: 0, value: hex("00010004")),
+                wire.Field(code: 1, value: hex("0268320568332d3139")),
+                wire.Field(code: 4, value: hex("c0000201")),
+            ],
+        )),
+        "004000010000003c0030001003666f6f076578616d706c65036f7267000000000400010004000100090268320568332d313900040004c0000201",
+    )?
+    verify_rr(
+        Svcb(wire.Service(
+            priority: 16,
+            target: domain("foo.example.org"),
+            params: [wire.Field(code: 1, value: hex("08665c6f6f2c626172026832"))],
+        )),
+        "004000010000003c0023001003666f6f076578616d706c65036f7267000001000c08665c6f6f2c626172026832",
+    )?
+    for (
+        figure,
+        suffix,
+    ) in [
+        (
+            "11",
+            "004000010000003c0021000103666f6f076578616d706c6503636f6d00007b0003616263007b0003646566",
+        ),
+        ("12 mandatory", "004000010000003c0017000103666f6f076578616d706c6503636f6d0000000000"),
+        ("12 alpn", "004000010000003c0017000103666f6f076578616d706c6503636f6d0000010000"),
+        ("12 port", "004000010000003c0017000103666f6f076578616d706c6503636f6d0000030000"),
+        ("12 ipv4hint", "004000010000003c0017000103666f6f076578616d706c6503636f6d0000040000"),
+        ("12 ipv6hint", "004000010000003c0017000103666f6f076578616d706c6503636f6d0000060000"),
+        ("13", "004000010000003c001a000103666f6f076578616d706c6503636f6d0000020003616263"),
+        ("14", "004000010000003c0019000103666f6f076578616d706c6503636f6d0000000002007b"),
+        ("15", "004000010000003c0019000103666f6f076578616d706c6503636f6d00000000020000"),
+        (
+            "16",
+            "004000010000003c0022000103666f6f076578616d706c6503636f6d0000000004007b007b007b0003616263",
+        ),
+    ] {
+        if wire.decode(one_rr(suffix)) != Error(InvalidService) {
+            return Error(string.from(figure))
+        }
+    }
+    Ok(())
+}
