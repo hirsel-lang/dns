@@ -2,9 +2,9 @@ name: Package laws
 
 on:
   pull_request:
+    branches: [main]
   push:
     branches: [main]
-    tags: ['v*']
   schedule:
     - cron: '24 3 * * *'
   workflow_dispatch:
@@ -18,4 +18,13 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
+    with:
+      required: |-
+        hirsel.ai/dns@1/laws/rfc9460_service_binding_vectors
+      floors: '{".":15}'
+      corpus: |-
+        . --exact hirsel.ai/dns@1/laws/rfc9460_service_binding_vectors
+      corpus-required: |-
+        hirsel.ai/dns@1/laws/rfc9460_service_binding_vectors
+      corpus-floors: '{". --exact hirsel.ai/dns@1/laws/rfc9460_service_binding_vectors":1}'
