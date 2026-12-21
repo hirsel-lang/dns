@@ -77,6 +77,6 @@ extended RCODE, version and flags, and its fields retain option order.
 ```sh
 hirsel fmt --check .
 hirsel check .
-hirsel test . --rerun
+hirsel test . --all --rerun
 hirsel audit . --frozen
 ```
