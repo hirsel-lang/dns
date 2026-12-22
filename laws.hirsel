@@ -111,6 +111,9 @@ fn truncated_reserved_and_cyclic_names() -> Result[(), String] {
         b"\x07example\x80",
         b"\x07example\x40",
         b"\xc0\x02\xc0\x00",
+        // miekg accepts pointers into the middle of a label. This package refuses them.
+        b"\x03foo\x05\x03com\x00\x07example\xc0\x05",
+        b"\x28\x25\x22\x1f\x1c\x19\x16\x13\x10\x0d\x00xxxxxxxxxxxx\xc0\x0a\xc0\x09\xc0\x08\xc0\x07\xc0\x06\xc0\x05\xc0\x04\xc0\x03\xc0\x02\xc0\x01",
     ] {
         let mut d = name.decoder()
         let mut at = 0u64
@@ -208,6 +211,15 @@ fn addresses_aliases_mail_service_and_text() -> Result[(), String] {
         Caa(flags: 128, tag: b"issue", value: b"ca.test"),
         "010100010000003c000e8005697373756563612e74657374",
     )?
+    // RFC 3597 section 4 has receivers accept a compressed SRV target.
+    let mut m = reply()
+    list.push(
+        mut m.answers,
+        answer(Srv(priority: 1, weight: 2, port: 443, target: domain("example.org")), 60),
+    )
+    if wire.decode(one_rr("002100010000003c00080001000201bbc00c")) != Ok(take m) {
+        return Error("compressed SRV target")
+    }
     verify_rr(Opaque(kind: 65280, data: b"\xc0\xff"), "ff0000010000003c0002c0ff")
 }
 
@@ -356,7 +368,6 @@ fn malformed_records_and_counts() -> Result[(), String] {
         "000500010000003c0002c00d",
         "000500010000003c0002c029",
         "000500010000003c0002c02a",
-        "002100010000003c00080001000201bbc00c",
         "004100010000003c00040001c00c",
     ] {
         if wire.decode(one_rr(s)) != Error(BadName(Pointer)) {
@@ -368,6 +379,115 @@ fn malformed_records_and_counts() -> Result[(), String] {
         || wire.decode(hex("00000000ffffffffffffffff")) != Error(Counts)
         || wire.decode(hex("000000000000000000000000ff")) != Error(Trailing) {
         return Error("bad tag, field boundary, counts or trailing byte")
+    }
+    Ok(())
+}
+
+// The DNAME, NAPTR and private-type RDATA stay opaque, yet servers point into them.
+@test
+fn pointers_into_opaque_rdata() -> Result[(), String] {
+    let head = "1234818000010002000000000161076578616d706c65036f72670000010001"
+    for (
+        kind,
+        rdata,
+        tail,
+        owner,
+    ) in [
+        (39u16, "076578616d706c65036e657400", "0161c02b", "a.example.net"),
+        (39u16, "076578616d706c65036e657400", "0161c033", "a.net"),
+        (35u16, "000a000a01730000076578616d706c65036e657400", "c033", "example.net"),
+    ] {
+        let data = hex(rdata)
+        let mut packet = hex(head)
+        list.append(mut packet, b"\xc0\x0e")
+        for b in b"\x00\x00\x00\x01\x00\x00\x00\x3c\x00" {
+            list.push(mut packet, b)
+        }
+        let at = list.len(packet) - 8
+        packet[at] = int.truncate(kind)
+        list.push(mut packet, int.truncate(list.len(data)))
+        list.append(mut packet, data)
+        list.append(mut packet, hex("c00c000500010000003c0004"))
+        let tail_bytes = hex(tail)
+        let last = list.len(packet) - 1
+        packet[last] = int.truncate(list.len(tail_bytes))
+        list.append(mut packet, tail_bytes)
+        let mut m = wire.query(domain("a.example.org"), 1, 0x1234)
+        m.flags = 0x8180
+        list.push(mut m.answers, answer(Opaque(kind, data: take data), 60))
+        list.push(
+            mut m.answers,
+            wire.Record(
+                owner: domain("a.example.org"),
+                class: 1,
+                ttl: 60,
+                data: Cname(domain(owner)),
+            ),
+        )
+        if wire.decode(packet) != Ok(take m) {
+            return Error(string.from(owner))
+        }
+    }
+    let mut packet = hex(head)
+    list.append(mut packet, hex("c00eff0000010000003c0005076578616d"))
+    list.append(mut packet, hex("c00c000500010000003c0002c02b"))
+    if let Ok(_) = wire.decode(packet) {
+        return Error("name ran past the end of its opaque record")
+    }
+    Ok(())
+}
+
+// Cases by miekg name: TestDynamicUpdateUnpack, TestDynamicUpdateZeroRdataUnpack,
+// TestNoRdataUnpack and TestMalformedPackets. miekg also reads empty RDATA in class
+// IN, which this package refuses. Left out: the zone-file parser and printer, the
+// DNSSEC, TSIG and SIG(0) record types, and length prediction, which have no
+// counterpart here.
+@test
+fn rfc2136_updates_and_empty_rdata() -> Result[(), String] {
+    let packet = hex(
+        "ab4428000001000000020000076578616d706c650000060001c00c000100ff000000000000c00c000100010000000000047f000001",
+    )
+    let owner = domain("example")
+    let mut m = wire.query(clone(owner), 6, 0xab44)
+    m.flags = 0x2800
+    list.push(
+        mut m.authorities,
+        wire.Record(owner: clone(owner), class: 255, ttl: 0, data: Opaque(kind: 1, data: b"")),
+    )
+    list.push(
+        mut m.authorities,
+        wire.Record(owner: take owner, class: 1, ttl: 0, data: A(0x7f000001)),
+    )
+    if wire.decode(packet) != Ok(clone(m)) || wire.encode(m, true) != Ok(take packet) {
+        return Error("add and delete in one update")
+    }
+    let codes: Inline[u16, 13] = [1, 2, 5, 6, 12, 15, 16, 28, 33, 39, 64, 65, 257]
+    let classes: Inline[u16, 3] = [254, 255, 1]
+    for code in codes {
+        for class in classes {
+            m.authorities[0].class = class
+            m.authorities[0].data = Opaque(kind: code, data: b"")
+            let mut b = hex("ab4428000001000000020000076578616d706c650000060001c00c")
+            let words: Inline[u16, 5] = [code, class, 0, 0, 0]
+            for word in words {
+                list.push(mut b, int.truncate(word >> 8))
+                list.push(mut b, int.truncate(word))
+            }
+            list.append(mut b, hex("c00c000100010000000000047f000001"))
+            if class != 1 || code == 39 {
+                if wire.decode(b) != Ok(clone(m)) || wire.encode(m, true) != Ok(take b) {
+                    return Error("empty RDATA in an update")
+                }
+            } else if wire.encode(m, true) != Error(TypedRecord) {
+                return Error("encoded an empty IN record")
+            } else if let Ok(_) = wire.decode(b) {
+                return Error("decoded an empty IN record")
+            }
+        }
+    }
+    let bad = hex("0021641c0000000100000000000078787878787878787878787303636f6d0000100001")
+    if let Ok(_) = wire.decode(bad) {
+        return Error("miekg malformed packet")
     }
     Ok(())
 }

@@ -114,13 +114,49 @@ pub fn append_text(n: Name, mut out: String) -> u64 {
     string.byte_len(out) - before
 }
 
-/// Start a fresh index for each packet. Only complete earlier names can supply suffixes.
+type Region {
+    start: u64,
+    end: u64
+}
+
+/// Start a fresh index for each packet. Only complete earlier names and
+/// registered opaque regions can supply suffixes.
 pub opaque type Decoder {
-    labels: Map[u64, bool]
+    labels: Map[u64, bool],
+    opaque_regions: List[Region]
 }
 
 pub fn decoder() -> Decoder {
-    Decoder(labels: map.new())
+    Decoder(labels: map.new(), opaque_regions: list.new())
+}
+
+/// Let later pointers target [start, end), RDATA of a type the caller cannot
+/// parse and that may hold names. Regions must arrive in packet order.
+pub fn register_opaque(mut d: Decoder, start: u64, end: u64) {
+    if start < end {
+        list.push(mut d.opaque_regions, Region(start, end))
+    }
+}
+
+// Return the exclusive bound for a name starting at an allowed pointer target.
+fn target_end(d: Decoder, target: u64, segment: u64) -> Option[u64] {
+    if map.get(d.labels, target) != None {
+        return Some(segment)
+    }
+    let mut lo = 0u64
+    let mut hi = list.len(d.opaque_regions)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if d.opaque_regions[mid].end <= target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == list.len(d.opaque_regions) || d.opaque_regions[lo].start > target {
+        return None
+    }
+    Some(order.min(segment, d.opaque_regions[lo].end))
 }
 
 /// Read one field within [at, end). Advance only past its in-place bytes.
@@ -152,7 +188,10 @@ pub fn read(
                 return Error(Short)
             }
             let target = ((size & 63) << 8) | int.widen(packet[pos + 1])
-            if !compressed || target >= segment || map.get(d.labels, target) == None {
+            if !compressed || target >= segment {
+                return Error(Pointer)
+            }
+            let Some(bound) = target_end(d, target, segment) else {
                 return Error(Pointer)
             }
             if jumps == 0 {
@@ -162,7 +201,7 @@ pub fn read(
             if jumps > 127 {
                 return Error(PointerLimit)
             }
-            ceiling = segment
+            ceiling = bound
             segment = target
             pos = target
         } else if size > 63 {

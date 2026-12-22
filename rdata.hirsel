@@ -25,6 +25,11 @@ fn typed(code: u16, class: u16) -> bool noalloc {
     }
 }
 
+// RFC 2136 sections 2.4 and 2.5 use an empty RDATA under class ANY or NONE.
+fn update_marker(code: u16, class: u16, length: u64) -> bool noalloc {
+    length == 0 && code != 41 && (class == 254 || class == 255)
+}
+
 fn caa_tag(tag: Bytes) -> bool noalloc {
     if list.len(tag) == 0 || list.len(tag) > 255 {
         return false
@@ -130,7 +135,8 @@ fn read_data(
     start: u64,
     end: u64,
 ) -> Result[Rdata, Error] {
-    if !typed(code, class) {
+    if !typed(code, class) || update_marker(code, class, end - start) {
+        name.register_opaque(mut names, start, end)
         return Ok(Opaque(kind: code, data: clone(list.slice(m, start, end))))
     }
     let n = end - start
@@ -148,7 +154,7 @@ fn read_data(
                 return Error(RecordLength)
             }
             at += prefix
-            let target = name.read(mut names, m, mut at, end, code != 33) ?=> BadName
+            let target = name.read(mut names, m, mut at, end, true) ?=> BadName
             if at != end {
                 return Error(RecordLength)
             }
@@ -248,7 +254,7 @@ fn write_fields(mut out: Bytes, fields: List[Field]) -> Result[(), Error] {
 fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
     match data {
         Opaque(kind: code, data: raw) => {
-            if typed(code, class) {
+            if typed(code, class) && !update_marker(code, class, list.len(raw)) {
                 return Error(TypedRecord)
             }
             return append(mut w.out, raw)

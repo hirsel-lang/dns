@@ -21,8 +21,24 @@ jobs:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
     with:
       required: |-
+        hirsel.ai/dns@1/laws/addresses_aliases_mail_service_and_text
+        hirsel.ai/dns@1/laws/bad_service_parameters
+        hirsel.ai/dns@1/laws/doh_malformed_requests
+        hirsel.ai/dns@1/laws/doh_response_matching_and_freshness
+        hirsel.ai/dns@1/laws/encoder_bounds_and_opaque_types
+        hirsel.ai/dns@1/laws/extended_rcode_and_options
+        hirsel.ai/dns@1/laws/malformed_records_and_counts
+        hirsel.ai/dns@1/laws/multiple_questions_and_suffix_chain
+        hirsel.ai/dns@1/laws/name_text_and_wire_boundaries
+        hirsel.ai/dns@1/laws/pointers_into_opaque_rdata
+        hirsel.ai/dns@1/laws/rfc1035_compressed_names
+        hirsel.ai/dns@1/laws/rfc2136_updates_and_empty_rdata
+        hirsel.ai/dns@1/laws/rfc8484_request_examples
         hirsel.ai/dns@1/laws/rfc9460_service_binding_vectors
-      floors: '{".":15}'
+        hirsel.ai/dns@1/laws/soa_and_negative_cache
+        hirsel.ai/dns@1/laws/svcb_and_https_parameters
+        hirsel.ai/dns@1/laws/truncated_reserved_and_cyclic_names
+      floors: '{".":17}'
       corpus: |-
         . --exact hirsel.ai/dns@1/laws/rfc9460_service_binding_vectors
       corpus-required: |-

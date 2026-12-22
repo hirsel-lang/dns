@@ -32,8 +32,9 @@ IDNA externally.
 text. Both preserve case. Use `equal` for DNS comparison and `normalize`
 for a lowercase map key. For individual wire fields, create one `decoder()`
 per packet and call `read` in wire order. Compression pointers must refer
-to previously decoded label boundaries. Each jump moves to an earlier
-segment, with a limit of 127 jumps per name.
+to previously decoded label boundaries or into a range passed to
+`register_opaque`. Each jump moves to an earlier segment, with a limit of
+127 jumps per name.
 
 ## Messages
 
@@ -50,7 +51,12 @@ addresses. NS, CNAME, PTR, MX, SOA and SRV expose names. TXT retains each
 character string, including empty strings. CAA preserves tag and value
 bytes. SVCB and HTTPS expose priority, an uncompressed target and ordered
 key/value parameters. Unknown records use `Opaque` and keep their RDATA
-verbatim. The codec cannot relocate embedded pointers in opaque data.
+verbatim. The codec cannot relocate embedded pointers in opaque data. Later
+names may point into opaque data, as servers do for DNAME and NAPTR.
+
+Dynamic update messages (RFC 2136) use records with empty RDATA under class
+ANY (255) or NONE (254). These decode and encode as `Opaque` with no data,
+even for a typed kind.
 
 Append `dns.wire.edns(1232, 0, 0x8000, [])` to the additional section
 for EDNS version zero with the DNSSEC OK bit. Only one root-owned OPT

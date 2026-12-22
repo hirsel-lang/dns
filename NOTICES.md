@@ -6,7 +6,7 @@ RFC 1035 section 4.1.4 and RFC 8484 sections 4.1.1 and 5.1.
 
 Selected name, pointer and service parameter test cases are adapted from
 [miekg/dns](https://github.com/miekg/dns/tree/5cb3c6e994c2375034f25fc4f21fa88b2c047587)
-(`msg_test.go`, `svcb_test.go`). Its license follows.
+(`msg_test.go`, `parse_test.go`, `svcb_test.go`, `update_test.go`). Its license follows.
 
 BSD 3-Clause License
 
