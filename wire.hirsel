@@ -122,45 +122,6 @@ pub fn edns(payload: u16, extended: u8, flags: u16, take options: List[Field]) -
     )
 }
 
-fn push_u16(mut out: Bytes, v: u16) {
-    list.push(mut out, int.truncate(v >> 8))
-    list.push(mut out, int.truncate(v))
-}
-
-fn push_u64(mut out: Bytes, v: u64) {
-    for i in 0u64 .. 8 {
-        list.push(mut out, int.truncate(v >> (56 - 8 * i)))
-    }
-}
-
-fn u16_at(m: Bytes, at: u64) -> u16 noalloc {
-    let hi: u16 = int.widen(m[at])
-    let lo: u16 = int.widen(m[at + 1])
-    (hi << 8) | lo
-}
-
-fn u32_at(m: Bytes, at: u64) -> u32 noalloc {
-    let mut v: u32 = 0
-    for i in at .. at + 4 {
-        let b: u32 = int.widen(m[i])
-        v = (v << 8) | b
-    }
-    v
-}
-
-fn u64_at(m: Bytes, at: u64) -> u64 noalloc {
-    let mut v: u64 = 0
-    for i in at .. at + 8 {
-        v = (v << 8) | int.widen(m[i])
-    }
-    v
-}
-
-fn push_u32(mut out: Bytes, v: u32) {
-    push_u16(mut out, int.truncate(v >> 16))
-    push_u16(mut out, int.truncate(v))
-}
-
 fn read_records(
     packet: Bytes,
     mut names: name.Decoder,
@@ -177,10 +138,10 @@ fn read_records(
         if n - at < 10 {
             return Error(Short)
         }
-        let kind = u16_at(packet, at)
-        let class = u16_at(packet, at + 2)
-        let ttl = u32_at(packet, at + 4)
-        let length: u64 = int.widen(u16_at(packet, at + 8))
+        let kind: u16 = list.word_be(packet, at)
+        let class: u16 = list.word_be(packet, at + 2)
+        let ttl: u32 = list.word_be(packet, at + 4)
+        let length: u64 = int.widen(list.word_be::[u16](packet, at + 8))
         if kind == 41 {
             if opt || !additional || packet[start] != 0 || (ttl & 0x00ff0000) != 0 {
                 return Error(InvalidOpt)
@@ -208,10 +169,10 @@ pub fn decode(packet: Bytes) -> Result[Message, Error] {
     if n < 12 {
         return Error(Short)
     }
-    let q: u64 = int.widen(u16_at(packet, 4))
-    let a: u64 = int.widen(u16_at(packet, 6))
-    let ns: u64 = int.widen(u16_at(packet, 8))
-    let ar: u64 = int.widen(u16_at(packet, 10))
+    let q: u64 = int.widen(list.word_be::[u16](packet, 4))
+    let a: u64 = int.widen(list.word_be::[u16](packet, 6))
+    let ns: u64 = int.widen(list.word_be::[u16](packet, 8))
+    let ar: u64 = int.widen(list.word_be::[u16](packet, 10))
     if 5 * q + 11 * (a + ns + ar) > n - 12 {
         return Error(Counts)
     }
@@ -225,7 +186,11 @@ pub fn decode(packet: Bytes) -> Result[Message, Error] {
         }
         list.push(
             mut questions,
-            Question(owner: take owner, kind: u16_at(packet, at), class: u16_at(packet, at + 2)),
+            Question(
+                owner: take owner,
+                kind: list.word_be(packet, at),
+                class: list.word_be(packet, at + 2),
+            ),
         )
         at += 4
     }
@@ -236,8 +201,8 @@ pub fn decode(packet: Bytes) -> Result[Message, Error] {
         return Error(Trailing)
     }
     Ok(Message(
-        id: u16_at(packet, 0),
-        flags: u16_at(packet, 2),
+        id: list.word_be(packet, 0),
+        flags: list.word_be(packet, 2),
         questions: take questions,
         answers: take answers,
         authorities: take authorities,
@@ -263,7 +228,7 @@ fn write_name(mut w: Writer, n: name.Name) {
     while labels[at] != 0 {
         let suffix = list.slice(labels, at, list.len(labels))
         if let Some(offset) = map.get(w.suffixes, suffix) {
-            push_u16(mut w.out, 0xc000 | offset)
+            list.put_word_be(mut w.out, 0xc000 | offset)
             return
         }
         if list.len(w.out) < 16384 {
@@ -290,11 +255,11 @@ fn write_records(mut w: Writer, records: List[Record], additional: bool) -> Resu
             opt = true
         }
         write_name(mut w, r.owner)
-        push_u16(mut w.out, code)
-        push_u16(mut w.out, r.class)
-        push_u32(mut w.out, r.ttl)
+        list.put_word_be(mut w.out, code)
+        list.put_word_be(mut w.out, r.class)
+        list.put_word_be(mut w.out, r.ttl)
         let at = list.len(w.out)
-        push_u16(mut w.out, 0u16)
+        list.put_word_be(mut w.out, 0u16)
         write_data(mut w, r.data, r.class)?
         if list.len(w.out) > MAX_MESSAGE {
             return Error(TooLarge)
@@ -309,8 +274,8 @@ fn write_records(mut w: Writer, records: List[Record], additional: bool) -> Resu
 /// Derive counts and RDLENGTHs, optionally compressing repeated suffixes.
 pub fn encode(m: Message, compress: bool) -> Result[Bytes, Error] {
     let mut w = Writer(out: list.new(), suffixes: map.new(), compress)
-    push_u16(mut w.out, m.id)
-    push_u16(mut w.out, m.flags)
+    list.put_word_be(mut w.out, m.id)
+    list.put_word_be(mut w.out, m.flags)
     for count in [
         list.len(m.questions),
         list.len(m.answers),
@@ -320,12 +285,12 @@ pub fn encode(m: Message, compress: bool) -> Result[Bytes, Error] {
         if count > 65535 {
             return Error(Counts)
         }
-        push_u16(mut w.out, int.truncate(count))
+        list.put_word_be::[u16](mut w.out, int.truncate(count))
     }
     for q in m.questions {
         write_name(mut w, q.owner)
-        push_u16(mut w.out, q.kind)
-        push_u16(mut w.out, q.class)
+        list.put_word_be(mut w.out, q.kind)
+        list.put_word_be(mut w.out, q.class)
         if list.len(w.out) > MAX_MESSAGE {
             return Error(TooLarge)
         }

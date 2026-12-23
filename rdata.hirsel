@@ -80,7 +80,7 @@ fn check_service(s: Service) -> Result[(), Error] {
                 let mut at = 0u64
                 let mut j = 1u64
                 while at < n {
-                    let key = u16_at(p.value, at)
+                    let key: u16 = list.word_be(p.value, at)
                     while j < list.len(s.params) && s.params[j].code < key {
                         j += 1
                     }
@@ -115,8 +115,8 @@ fn read_fields(m: Bytes, start: u64, end: u64) -> Result[List[Field], Error] {
         if end - at < 4 {
             return Error(RecordLength)
         }
-        let code = u16_at(m, at)
-        let n: u64 = int.widen(u16_at(m, at + 2))
+        let code: u16 = list.word_be(m, at)
+        let n: u64 = int.widen(list.word_be::[u16](m, at + 2))
         at += 4
         if n > end - at {
             return Error(RecordLength)
@@ -142,8 +142,8 @@ fn read_data(
     let n = end - start
     let mut at = start
     match code {
-        1 if n == 4 => Ok(A(u32_at(m, start))),
-        28 if n == 16 => Ok(Aaaa(u64_at(m, start), u64_at(m, start + 8))),
+        1 if n == 4 => Ok(A(list.word_be(m, start))),
+        28 if n == 16 => Ok(Aaaa(list.word_be(m, start), list.word_be(m, start + 8))),
         2 | 5 | 12 | 15 | 33 => {
             let prefix: u64 = match code {
                 15 => 2,
@@ -163,11 +163,11 @@ fn read_data(
                     2 => Ns(take target),
                     5 => Cname(take target),
                     12 => Ptr(take target),
-                    15 => Mx(preference: u16_at(m, start), exchange: take target),
+                    15 => Mx(preference: list.word_be(m, start), exchange: take target),
                     _ => Srv(
-                        priority: u16_at(m, start),
-                        weight: u16_at(m, start + 2),
-                        port: u16_at(m, start + 4),
+                        priority: list.word_be(m, start),
+                        weight: list.word_be(m, start + 2),
+                        port: list.word_be(m, start + 4),
                         target: take target,
                     ),
                 },
@@ -182,11 +182,11 @@ fn read_data(
             Ok(Soa(
                 primary: take primary,
                 mailbox: take mailbox,
-                serial: u32_at(m, at),
-                refresh: u32_at(m, at + 4),
-                retry: u32_at(m, at + 8),
-                expire: u32_at(m, at + 12),
-                minimum: u32_at(m, at + 16),
+                serial: list.word_be(m, at),
+                refresh: list.word_be(m, at + 4),
+                retry: list.word_be(m, at + 8),
+                expire: list.word_be(m, at + 12),
+                minimum: list.word_be(m, at + 16),
             ))
         },
         16 if n > 0 => {
@@ -207,7 +207,7 @@ fn read_data(
             at += 2
             let target = name.read(mut names, m, mut at, end, false) ?=> BadName
             let service = Service(
-                priority: u16_at(m, start),
+                priority: list.word_be(m, start),
                 target: take target,
                 params: read_fields(m, at, end)?,
             )
@@ -244,8 +244,8 @@ fn append(mut out: Bytes, data: Bytes) -> Result[(), Error] {
 
 fn write_fields(mut out: Bytes, fields: List[Field]) -> Result[(), Error] {
     for f in fields {
-        push_u16(mut out, f.code)
-        push_u16(mut out, int.truncate(list.len(f.value)))
+        list.put_word_be(mut out, f.code)
+        list.put_word_be::[u16](mut out, int.truncate(list.len(f.value)))
         append(mut out, f.value)?
     }
     Ok(())
@@ -264,20 +264,20 @@ fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
         },
     }
     match data {
-        A(v) => push_u32(mut w.out, v),
+        A(v) => list.put_word_be(mut w.out, v),
         Aaaa(hi, lo) => {
-            push_u64(mut w.out, hi)
-            push_u64(mut w.out, lo)
+            list.put_word_be(mut w.out, hi)
+            list.put_word_be(mut w.out, lo)
         },
         Ns(target) | Cname(target) | Ptr(target) => write_name(mut w, target),
         Mx(preference: p, exchange: target) => {
-            push_u16(mut w.out, p)
+            list.put_word_be(mut w.out, p)
             write_name(mut w, target)
         },
         Srv(priority: p, weight: weight, port: port, target: target) => {
-            push_u16(mut w.out, p)
-            push_u16(mut w.out, weight)
-            push_u16(mut w.out, port)
+            list.put_word_be(mut w.out, p)
+            list.put_word_be(mut w.out, weight)
+            list.put_word_be(mut w.out, port)
             list.append(mut w.out, name.wire_bytes(target))
         },
         Soa(
@@ -291,11 +291,11 @@ fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
         ) => {
             write_name(mut w, server)
             write_name(mut w, mailbox)
-            push_u32(mut w.out, serial)
-            push_u32(mut w.out, refresh)
-            push_u32(mut w.out, retry)
-            push_u32(mut w.out, expire)
-            push_u32(mut w.out, minimum)
+            list.put_word_be(mut w.out, serial)
+            list.put_word_be(mut w.out, refresh)
+            list.put_word_be(mut w.out, retry)
+            list.put_word_be(mut w.out, expire)
+            list.put_word_be(mut w.out, minimum)
         },
         Txt(strings) => {
             if list.len(strings) == 0 {
@@ -320,7 +320,7 @@ fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
         },
         Svcb(s) | Https(s) => {
             check_service(s)?
-            push_u16(mut w.out, s.priority)
+            list.put_word_be(mut w.out, s.priority)
             list.append(mut w.out, name.wire_bytes(s.target))
             write_fields(mut w.out, s.params)?
         },

@@ -138,21 +138,16 @@ pub fn register_opaque(mut d: Decoder, start: u64, end: u64) {
     }
 }
 
+fn ends_by(r: Region, target: u64) -> bool noalloc {
+    r.end <= target
+}
+
 // Return the exclusive bound for a name starting at an allowed pointer target.
 fn target_end(d: Decoder, target: u64, segment: u64) -> Option[u64] {
     if map.get(d.labels, target) != None {
         return Some(segment)
     }
-    let mut lo = 0u64
-    let mut hi = list.len(d.opaque_regions)
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if d.opaque_regions[mid].end <= target {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
-    }
+    let lo = list.partition_point(d.opaque_regions, target, ends_by)
     if lo == list.len(d.opaque_regions) || d.opaque_regions[lo].start > target {
         return None
     }
