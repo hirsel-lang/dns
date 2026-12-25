@@ -110,7 +110,7 @@ fn check_service(s: Service) -> Result[(), Error] {
 
 fn read_fields(m: Bytes, start: u64, end: u64) -> Result[List[Field], Error] {
     let mut at = start
-    let mut fields: List[Field] = list.new()
+    let mut fields: List[Field] = list.with_capacity(std.order.min(4, (end - start) / 4))
     while at < end {
         if end - at < 4 {
             return Error(RecordLength)
@@ -190,7 +190,8 @@ fn read_data(
             ))
         },
         16 if n > 0 => {
-            let mut strings: List[Bytes] = list.new()
+            let count = std.order.min(4, n / (1 + int.widen(m[at])))
+            let mut strings: List[Bytes] = list.with_capacity(count)
             while at < end {
                 let size: u64 = int.widen(m[at])
                 at += 1

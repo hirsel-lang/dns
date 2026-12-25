@@ -704,3 +704,125 @@ fn rfc9460_service_binding_vectors() -> Result[(), String] {
     }
     Ok(())
 }
+
+fn reference_name(mut out: Bytes, mut seen: Map[Bytes, u16], n: name.Name) {
+    let labels = name.wire_bytes(n)
+    let mut at = 0u64
+    while labels[at] != 0 {
+        let suffix = list.slice(labels, at, list.len(labels))
+        if let Some(offset) = map.get(seen, suffix) {
+            list.put_word_be(mut out, 0xc000 | offset)
+            return
+        }
+        if list.len(out) < 16384 {
+            map.insert(mut seen, clone(suffix), int.narrow(list.len(out)))
+        }
+        let end = at + 1 + int.widen(labels[at])
+        list.append(mut out, list.slice(labels, at, end))
+        at = end
+    }
+    list.push(mut out, 0u8)
+}
+
+fn reference_packet(m: wire.Message) -> Result[(), String] {
+    let mut out: Bytes = list.new()
+    let mut seen: Map[Bytes, u16] = map.new()
+    list.put_word_be(mut out, m.id)
+    list.put_word_be(mut out, m.flags)
+    for count in [
+        list.len(m.questions),
+        list.len(m.answers),
+        list.len(m.authorities),
+        list.len(m.additional),
+    ] {
+        list.put_word_be::[u16](mut out, int.narrow(count))
+    }
+    for q in m.questions {
+        reference_name(mut out, mut seen, q.owner)
+        list.put_word_be(mut out, q.kind)
+        list.put_word_be(mut out, q.class)
+    }
+    for section in [clone(m.answers), clone(m.authorities), clone(m.additional)] {
+        for r in section {
+            reference_name(mut out, mut seen, r.owner)
+            list.put_word_be(mut out, wire.kind(r.data))
+            list.put_word_be(mut out, r.class)
+            list.put_word_be(mut out, r.ttl)
+            let at = list.len(out)
+            list.put_word_be(mut out, 0u16)
+            match r.data {
+                Ns(target) | Cname(target) => reference_name(mut out, mut seen, target),
+                A(ip) => list.put_word_be(mut out, ip),
+                Opaque(kind: _, data: raw) => list.append(mut out, raw),
+                _ => return Error("unsupported reference record"),
+            }
+            list.set_word_be::[u16](mut out, at, int.narrow(list.len(out) - at - 2))
+        }
+    }
+    if wire.encode(m, true) != Ok(clone(out)) || wire.decode(out) != Ok(clone(m)) {
+        return Error("compression changed packet bytes or label case")
+    }
+    Ok(())
+}
+
+@test
+fn suffix_table_matches_first_occurrence_map() -> Result[(), String] {
+    for s in [".", "a", "www.Upper.Example.org", "a.b.c.d.e.f.g.h.i.j.k.l.m"] {
+        let q = wire.query(domain(s), 1, 0xabcd)
+        reference_packet(q)?
+        if wire.encode(q, true) != wire.encode(q, false) {
+            return Error("single question changed")
+        }
+    }
+    let mut m = reply()
+    let mut suffix = string.from("example.org")
+    for i in 0u64 .. 96 {
+        if i % 16 == 0 {
+            suffix = string.from("Example.org")
+        }
+        let next = "r\(i).\(suffix)"
+        let owner = domain(next)
+        list.push(
+            mut m.answers,
+            wire.Record(owner: clone(owner), class: 1, ttl: 30, data: Cname(domain(suffix))),
+        )
+        list.push(mut m.authorities, answer(Ns(clone(owner)), 30))
+        list.push(mut m.additional, wire.Record(owner: take owner, class: 1, ttl: 30, data: A(1)))
+        suffix = take next
+    }
+    reference_packet(m)?
+    let mut deep = wire.query(domain("a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z"), 1, 1)
+    list.push(
+        mut deep.questions,
+        wire.Question(
+            owner: domain("A.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z"),
+            kind: 1,
+            class: 1,
+        ),
+    )
+    reference_packet(deep)
+}
+
+@test
+fn pointer_limit_and_variable_rdata() -> Result[(), String] {
+    for offset in 16381u64 .. 16387 {
+        let mut m = reply()
+        let prefix = list.len(result.unwrap(wire.encode(m, true))) + 12
+        list.push(
+            mut m.answers,
+            answer(Opaque(kind: 65000, data: std.list.filled(offset - prefix, 0u8)), 60),
+        )
+        for i in 0u64 .. 3 {
+            list.push(
+                mut m.additional,
+                wire.Record(owner: domain("a.b.example.org"), class: 1, ttl: 60, data: A(1)),
+            )
+        }
+        reference_packet(m)?
+    }
+    verify_rr(Txt([b"", b"ab", b"\xff", b"", b"c"]), "001000010000003c00090002616201ff000163")?
+    verify_rr(
+        Caa(flags: 128, tag: b"issue", value: b"ca"),
+        "010100010000003c0009800569737375656361",
+    )
+}

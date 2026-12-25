@@ -210,35 +210,95 @@ pub fn decode(packet: Bytes) -> Result[Message, Error] {
     ))
 }
 
-type Writer {
-    out: Bytes,
-    suffixes: Map[Bytes, u16],
-    compress: bool
+type Suffix: plain {
+    hash: u32,
+    length: u16,
+    offset: u16
 }
 
-// Use exact bytes as keys to preserve case. The first occurrence wins, so
-// each link in an emitted pointer chain contributes at least one label.
+type Writer {
+    out: Bytes,
+    suffixes: List[Suffix],
+    used: u64
+}
+
+fn table(size: u64) -> List[Suffix] {
+    std.list.filled(size, Suffix(hash: 0, length: 0, offset: 0))
+}
+
+fn grow(mut w: Writer) {
+    let mut larger = table(2 * list.len(w.suffixes))
+    let mask = list.len(larger) - 1
+    for entry in w.suffixes {
+        if entry.offset != 0 {
+            let mut slot: u64 = int.widen(entry.hash) & mask
+            while larger[slot].offset != 0 {
+                slot = (slot + 1) & mask
+            }
+            larger[slot] = entry
+        }
+    }
+    w.suffixes = take larger
+}
+
+fn same_suffix(packet: Bytes, offset: u16, suffix: Bytes) -> bool noalloc {
+    let mut pos: u64 = int.widen(offset)
+    let mut at = 0u64
+    loop {
+        let start = pos
+        while packet[pos] < 0xc0 && packet[pos] != 0 {
+            pos += 1 + int.widen(packet[pos])
+        }
+        let end = at + pos - start
+        if list.compare_bytes(list.slice(packet, start, pos), list.slice(suffix, at, end))
+            != Equal {
+            return false
+        }
+        if packet[pos] == 0 {
+            return true
+        }
+        pos = int.widen(list.word_be::[u16](packet, pos) & 0x3fff)
+        at = end
+    }
+}
+
 fn write_name(mut w: Writer, n: name.Name) {
     let labels = name.wire_bytes(n)
-    if !w.compress {
+    if list.is_empty(w.suffixes) {
         list.append(mut w.out, labels)
         return
     }
+    let base = list.len(w.out)
     let mut at = 0u64
     while labels[at] != 0 {
         let suffix = list.slice(labels, at, list.len(labels))
-        if let Some(offset) = map.get(w.suffixes, suffix) {
-            list.put_word_be(mut w.out, 0xc000 | offset)
-            return
+        let hash = crc32c.update(0, suffix)
+        let length: u16 = int.narrow(list.len(suffix))
+        let mask = list.len(w.suffixes) - 1
+        let mut slot: u64 = int.widen(hash) & mask
+        while w.suffixes[slot].offset != 0 {
+            let entry = w.suffixes[slot]
+            if entry.hash == hash
+                && entry.length == length
+                && same_suffix(w.out, entry.offset, suffix) {
+                if at != 0 {
+                    list.append(mut w.out, list.slice(labels, 0, at))
+                }
+                list.put_word_be(mut w.out, 0xc000 | entry.offset)
+                return
+            }
+            slot = (slot + 1) & mask
         }
-        if list.len(w.out) < 16384 {
-            map.insert(mut w.suffixes, clone(suffix), int.truncate(list.len(w.out)))
+        if base + at < 16384 {
+            w.suffixes[slot] = Suffix(hash, length, offset: int.narrow(base + at))
+            w.used += 1
+            if w.used * 4 >= list.len(w.suffixes) * 3 {
+                grow(mut w)
+            }
         }
-        let end = at + 1 + int.widen(labels[at])
-        list.append(mut w.out, list.slice(labels, at, end))
-        at = end
+        at += 1 + int.widen(labels[at])
     }
-    list.push(mut w.out, 0u8)
+    list.append(mut w.out, labels)
 }
 
 fn write_records(mut w: Writer, records: List[Record], additional: bool) -> Result[(), Error] {
@@ -273,7 +333,19 @@ fn write_records(mut w: Writer, records: List[Record], additional: bool) -> Resu
 
 /// Derive counts and RDLENGTHs, optionally compressing repeated suffixes.
 pub fn encode(m: Message, compress: bool) -> Result[Bytes, Error] {
-    let mut w = Writer(out: list.new(), suffixes: map.new(), compress)
+    let q = list.len(m.questions)
+    let records = list.len(m.answers) + list.len(m.authorities) + list.len(m.additional)
+    let capacity = if q == 1 && records == 0 {
+        16 + list.len(name.wire_bytes(m.questions[0].owner))
+    } else {
+        std.order.min(MAX_MESSAGE, 12 + 32 * (q + records))
+    }
+    let suffixes = if compress && (q > 1 || records != 0) {
+        table(int.next_power_of_two(std.order.max(16, std.order.min(4096, 2 * (q + records)))))
+    } else {
+        list.new()
+    }
+    let mut w = Writer(out: list.with_capacity(capacity), suffixes: take suffixes, used: 0)
     list.put_word_be(mut w.out, m.id)
     list.put_word_be(mut w.out, m.flags)
     for count in [
