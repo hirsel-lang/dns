@@ -1,5 +1,5 @@
-fn domain(s: String) -> name.Name {
-    let Ok(take n) = name.parse(s) else {
+fn domain(s: String) -> std.dns.Name {
+    let Ok(take n) = std.dns.presentation_name(s) else {
         fail("bad fixture name")
     }
     take n
@@ -21,129 +21,6 @@ fn reply() -> wire.Message {
     let mut m = wire.query(domain("example.org"), 1, 0x1234)
     m.flags = 0x8180
     take m
-}
-
-@test
-fn name_text_and_wire_boundaries() -> Result[(), String] {
-    let mixed = domain("_Foo.Example.")
-    let lower = domain("_foo.example")
-    if !name.equal(mixed, lower)
-        || name.normalize(mixed) != lower
-        || name.wire_bytes(mixed) != b"\x04_Foo\x07Example\x00" {
-        return Error("case or absolute form")
-    }
-    let mut text = string.new()
-    let _ = name.append_text(domain("www\\046this.is.\\131an.example.org."), mut text)
-    if text != "www\\046this.is.\\131an.example.org" || name.wire_bytes(domain(".")) != b"\x00" {
-        return Error("escaped octet or root")
-    }
-    for bad in ["", "..", ".a", "foo..bar", "a..", "a b", "\\256", "\\11", "\\00x"] {
-        if let Ok(_) = name.parse(bad) {
-            return Error("invalid name accepted")
-        }
-    }
-    let mut label = string.new()
-    string.push_fill(mut label, 'x', 63)
-    let mut long = string.new()
-    for i in 0u64 .. 3 {
-        string.push(mut long, label)
-        string.push(mut long, ".")
-    }
-    string.push_fill(mut long, 'a', 61)
-    let n = domain(long)
-    if list.len(name.wire_bytes(n)) != 255 {
-        return Error("maximum name")
-    }
-    string.push(mut label, "x")
-    string.push(mut long, "a")
-    if name.parse(label) != Error(Label) || name.parse(long) != Error(NameLength) {
-        return Error("wire limits")
-    }
-    let mut packet = clone(name.wire_bytes(n))
-    list.append(mut packet, b"\x01z\xc0\x00")
-    let mut d = name.decoder()
-    let mut at = 0u64
-    if name.read(mut d, packet, mut at, 255, true) != Ok(n)
-        || name.read(mut d, packet, mut at, 259, true) != Error(NameLength) {
-        return Error("expanded name length")
-    }
-    Ok(())
-}
-
-@test
-fn rfc1035_compressed_names() -> Result[(), String] {
-    let mut packet = std.list.filled(20, 0u8)
-    list.append(mut packet, b"\x01F\x03ISI\x04ARPA\x00")
-    list.append(mut packet, std.list.filled(8, 0u8))
-    list.append(mut packet, b"\x03FOO\xc0\x14")
-    list.append(mut packet, std.list.filled(18, 0u8))
-    list.append(mut packet, b"\xc0\x1a")
-    list.append(mut packet, std.list.filled(27, 0u8))
-    let mut d = name.decoder()
-    let mut at = 20u64
-    if name.read(mut d, packet, mut at, 32, true) != Ok(domain("F.ISI.ARPA")) || at != 32 {
-        return Error("first occurrence")
-    }
-    at = 40
-    if name.read(mut d, packet, mut at, 46, true) != Ok(domain("FOO.F.ISI.ARPA")) || at != 46 {
-        return Error("label then pointer")
-    }
-    at = 64
-    if name.read(mut d, packet, mut at, 66, true) != Ok(domain("ARPA")) || at != 66 {
-        return Error("suffix")
-    }
-    at = 92
-    if name.read(mut d, packet, mut at, 93, true) != Ok(name.root()) || at != 93 {
-        return Error("root")
-    }
-    Ok(())
-}
-
-@test
-fn truncated_reserved_and_cyclic_names() -> Result[(), String] {
-    for bad in [
-        b"\x07example\x03",
-        b"\x07example\x03com",
-        b"\xc0",
-        b"\xc0\x00",
-        b"\x03foo\x03bar\x07example\xc0\x04",
-        b"\x02\xc0\xff\xc0\x01",
-        b"\x07example\x80",
-        b"\x07example\x40",
-        b"\xc0\x02\xc0\x00",
-        // miekg accepts pointers into the middle of a label. This package refuses them.
-        b"\x03foo\x05\x03com\x00\x07example\xc0\x05",
-        b"\x28\x25\x22\x1f\x1c\x19\x16\x13\x10\x0d\x00xxxxxxxxxxxx\xc0\x0a\xc0\x09\xc0\x08\xc0\x07\xc0\x06\xc0\x05\xc0\x04\xc0\x03\xc0\x02\xc0\x01",
-    ] {
-        let mut d = name.decoder()
-        let mut at = 0u64
-        if let Ok(_) = name.read(mut d, bad, mut at, list.len(bad), true) {
-            return Error("accepted bad label or jump")
-        }
-    }
-    let mut packet: Bytes = b"\x00"
-    let mut d = name.decoder()
-    let mut at = 0u64
-    for i in 0u64 .. 128 {
-        if name.read(mut d, packet, mut at, list.len(packet), true) != Ok(name.root()) {
-            return Error("short chain rejected")
-        }
-        list.push(mut packet, 0xc0u8)
-        list.push(
-            mut packet,
-            int.truncate(
-                if i == 0 {
-                    0u64
-                } else {
-                    at - 2
-                },
-            ),
-        )
-    }
-    if name.read(mut d, packet, mut at, list.len(packet), true) != Error(PointerLimit) {
-        return Error("pointer budget")
-    }
-    Ok(())
 }
 
 @test
@@ -266,7 +143,7 @@ fn soa_and_negative_cache() -> Result[(), String] {
 fn svcb_and_https_parameters() -> Result[(), String] {
     let s = wire.Service(
         priority: 1,
-        target: name.root(),
+        target: std.dns.Name(wire: b"\x00"),
         params: [
             wire.Field(code: 0, value: b"\x00\x01\xfd\xe8"),
             wire.Field(code: 1, value: b"\x02h2\x03h2c"),
@@ -494,6 +371,10 @@ fn rfc2136_updates_and_empty_rdata() -> Result[(), String] {
 
 @test
 fn encoder_bounds_and_opaque_types() -> Result[(), String] {
+    let bad = std.dns.Name(wire: b"\xc0\x0c")
+    if wire.encode(wire.query(take bad, 1, 0), false) != Error(BadName(Pointer)) {
+        return Error("raw pointer in an uncompressed question")
+    }
     let mut m = reply()
     list.push(mut m.answers, answer(Txt([]), 30))
     if wire.encode(m, true) != Error(RecordLength) {
@@ -705,8 +586,8 @@ fn rfc9460_service_binding_vectors() -> Result[(), String] {
     Ok(())
 }
 
-fn reference_name(mut out: Bytes, mut seen: Map[Bytes, u16], n: name.Name) {
-    let labels = name.wire_bytes(n)
+fn reference_name(mut out: Bytes, mut seen: Map[Bytes, u16], n: std.dns.Name) {
+    let labels = view n.wire
     let mut at = 0u64
     while labels[at] != 0 {
         let suffix = list.slice(labels, at, list.len(labels))

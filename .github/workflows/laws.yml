@@ -31,16 +31,15 @@ jobs:
         hirsel.ai/dns@1/laws/extended_rcode_and_options
         hirsel.ai/dns@1/laws/malformed_records_and_counts
         hirsel.ai/dns@1/laws/multiple_questions_and_suffix_chain
-        hirsel.ai/dns@1/laws/name_text_and_wire_boundaries
+        hirsel.ai/dns@1/laws/pointer_limit_and_variable_rdata
         hirsel.ai/dns@1/laws/pointers_into_opaque_rdata
-        hirsel.ai/dns@1/laws/rfc1035_compressed_names
         hirsel.ai/dns@1/laws/rfc2136_updates_and_empty_rdata
         hirsel.ai/dns@1/laws/rfc8484_request_examples
         hirsel.ai/dns@1/laws/rfc9460_service_binding_vectors
         hirsel.ai/dns@1/laws/soa_and_negative_cache
+        hirsel.ai/dns@1/laws/suffix_table_matches_first_occurrence_map
         hirsel.ai/dns@1/laws/svcb_and_https_parameters
-        hirsel.ai/dns@1/laws/truncated_reserved_and_cyclic_names
-      floors: '{".":17}'
+      floors: '{".":16}'
       corpus: |-
         . --exact hirsel.ai/dns@1/laws/rfc9460_service_binding_vectors
       corpus-required: |-

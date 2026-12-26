@@ -19,16 +19,7 @@ pub fn content_type() -> Bytes {
 }
 
 fn check_type(media: Bytes) -> Result[(), Error] {
-    if list.len(media) == 23 && std.http1.equal_ascii(media, b"application/dns-message") {
-        return Ok(())
-    }
-    if list.len(media) > 65535 {
-        return Error(ContentType)
-    }
-    let Ok(t) = std.media_type.parse(media) else {
-        return Error(ContentType)
-    }
-    if t.kind != b"application" || t.subtype != b"dns-message" {
+    if list.len(media) > std.dns.MAX_MESSAGE || !std.doh.is_dns_message(media) {
         return Error(ContentType)
     }
     Ok(())
@@ -46,8 +37,7 @@ pub fn post(query: wire.Message) -> Result[Bytes, Error] {
 pub fn get(query: wire.Message) -> Result[String, Error] {
     let packet = post(query)?
     let mut out = string.with_capacity(5 + (list.len(packet) * 4 + 2) / 3)
-    string.push(mut out, "?dns=")
-    std.base64.encode_url(mut out, packet, false)
+    std.doh.append_get(packet, mut out)
     Ok(take out)
 }
 
@@ -152,7 +142,7 @@ pub fn parse_response(
     for i in 0u64 .. list.len(m.questions) {
         let q = view query.questions[i]
         let a = view m.questions[i]
-        if q.kind != a.kind || q.class != a.class || !name.equal(q.owner, a.owner) {
+        if q.kind != a.kind || q.class != a.class || !std.dns.equal_names(q.owner, a.owner) {
             return Error(Mismatch)
         }
     }

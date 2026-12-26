@@ -9,7 +9,7 @@ With the package bound as `dns`, this builds the first GET example from
 
 ```hirsel
 pub fn main() -> Result[(), Exit] {
-    let Ok(take n) = dns.name.parse("www.example.com") else {
+    let Ok(take n) = std.dns.presentation_name("www.example.com") else {
         return Error(Exit(status: 1))
     }
     let q = dns.wire.query(take n, 1, 0)
@@ -22,19 +22,21 @@ pub fn main() -> Result[(), Exit] {
 
 ## Names
 
-`dns.name.parse` accepts dotted ASCII letters, digits, hyphens, underscores
+`std.dns.presentation_name` accepts dotted ASCII letters, digits, hyphens, underscores
 and decimal octet escapes such as `\046`. A final dot is optional. The root
 is `.`. Each label takes 1–63 octets and the expanded wire name takes at
 most 255 octets, including lengths and the root. Convert Unicode names to
 IDNA externally.
 
-`wire_bytes` borrows the uncompressed name. `append_text` writes escaped
-text. Both preserve case. Use `equal` for DNS comparison and `normalize`
-for a lowercase map key. For individual wire fields, create one `decoder()`
-per packet and call `read` in wire order. Compression pointers must refer
-to previously decoded label boundaries or into a range passed to
-`register_opaque`. Each jump moves to an earlier segment, with a limit of
-127 jumps per name.
+Messages use `std.dns.Name`. Its `wire` field holds the uncompressed
+bytes. `std.dns.name_text` writes escaped text. Both preserve case.
+Use `std.dns.equal_names` for DNS comparison and `std.dns.normalize_name`
+for a lowercase map key. `std.dns.name` constructs a lowercase resolver
+name and rejects escapes.
+
+The codec uses one `std.dns.name_decoder()` per packet. Pointers may
+target earlier label boundaries or a registered range of opaque RDATA.
+Each jump moves to an earlier segment, with a limit of 127 jumps per name.
 
 ## Messages
 
@@ -83,6 +85,6 @@ extended RCODE, version and flags, and its fields retain option order.
 ```sh
 hirsel fmt --check .
 hirsel check .
-hirsel test . --all --rerun
+hirsel test . --all
 hirsel audit . --frozen
 ```

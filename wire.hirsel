@@ -1,5 +1,4 @@
 //! DNS packets. Flags include QR, the four opcode bits and the low RCODE nibble.
-pub const MAX_MESSAGE: u64 = 65535
 
 pub const QR: u16 = 0x8000
 
@@ -16,7 +15,7 @@ pub const AD: u16 = 0x0020
 pub const CD: u16 = 0x0010
 
 pub type Error: key + send =
-    BadName(name.Error)
+    BadName(std.dns.NameError)
     | Short
     | TooLarge
     | Counts
@@ -28,7 +27,7 @@ pub type Error: key + send =
     | TypedRecord
 
 pub type Question: key + send {
-    owner: name.Name,
+    owner: std.dns.Name,
     kind: u16,
     class: u16
 }
@@ -43,7 +42,7 @@ pub type Message: key + send {
 }
 
 pub type Record: key + send {
-    owner: name.Name,
+    owner: std.dns.Name,
     class: u16,
     ttl: u32,
     data: Rdata
@@ -56,22 +55,22 @@ pub type Field: key + send {
 
 pub type Service: key + send {
     priority: u16,
-    target: name.Name,
+    target: std.dns.Name,
     params: List[Field]
 }
 
 pub type Rdata: key + send =
     A(u32)
     | Aaaa(u64, u64)
-    | Cname(name.Name)
-    | Ns(name.Name)
-    | Ptr(name.Name)
+    | Cname(std.dns.Name)
+    | Ns(std.dns.Name)
+    | Ptr(std.dns.Name)
     | Txt(List[Bytes])
-    | Mx(preference: u16, exchange: name.Name)
-    | Srv(priority: u16, weight: u16, port: u16, target: name.Name)
+    | Mx(preference: u16, exchange: std.dns.Name)
+    | Srv(priority: u16, weight: u16, port: u16, target: std.dns.Name)
     | Soa(
-        primary: name.Name,
-        mailbox: name.Name,
+        primary: std.dns.Name,
+        mailbox: std.dns.Name,
         serial: u32,
         refresh: u32,
         retry: u32,
@@ -84,7 +83,7 @@ pub type Rdata: key + send =
     | Opt(List[Field])
     | Opaque(kind: u16, data: Bytes)
 
-pub fn query(take owner: name.Name, kind: u16, id: u16) -> Message {
+pub fn query(take owner: std.dns.Name, kind: u16, id: u16) -> Message {
     Message(
         id,
         flags: RD,
@@ -115,7 +114,7 @@ pub fn rcode(m: Message) -> u16 noalloc {
 pub fn edns(payload: u16, extended: u8, flags: u16, take options: List[Field]) -> Record {
     let high: u32 = int.widen(extended)
     Record(
-        owner: name.root(),
+        owner: std.dns.Name(wire: b"\x00"),
         class: payload,
         ttl: (high << 24) | int.widen(flags),
         data: Opt(take options),
@@ -124,7 +123,7 @@ pub fn edns(payload: u16, extended: u8, flags: u16, take options: List[Field]) -
 
 fn read_records(
     packet: Bytes,
-    mut names: name.Decoder,
+    mut names: std.dns.NameDecoder,
     mut at: u64,
     count: u64,
     additional: bool,
@@ -137,7 +136,7 @@ fn read_records(
     let n = list.len(packet)
     for i in 0 .. count {
         let start = at
-        let owner = name.read(mut names, packet, mut at, n, true) ?=> BadName
+        let owner = std.dns.read_packet_name(mut names, packet, mut at, n, true) ?=> BadName
         if n - at < 10 {
             return Error(Short)
         }
@@ -167,7 +166,7 @@ fn read_records(
 /// Decode exactly one DNS packet. Check minimum section sizes before allocating.
 pub fn decode(packet: Bytes) -> Result[Message, Error] {
     let n = list.len(packet)
-    if n > MAX_MESSAGE {
+    if n > std.dns.MAX_MESSAGE {
         return Error(TooLarge)
     }
     if n < 12 {
@@ -182,39 +181,14 @@ pub fn decode(packet: Bytes) -> Result[Message, Error] {
         return Error(Counts)
     }
     let mut at = 12u64
-    if q == 1 && (a | ns | ar) == 0 {
-        let owner = name.read_single(packet, mut at, n) ?=> BadName
-        if n - at < 4 {
-            return Error(Short)
-        }
-        if at + 4 != n {
-            return Error(Trailing)
-        }
-        let head: u32 = list.word_be(packet, 0)
-        let qmeta: u32 = list.word_be(packet, at)
-        return Ok(Message(
-            id: int.truncate(head >> 16),
-            flags: int.truncate(head),
-            questions: [
-                Question(
-                    owner: take owner,
-                    kind: int.truncate(qmeta >> 16),
-                    class: int.truncate(qmeta),
-                ),
-            ],
-            answers: [],
-            authorities: [],
-            additional: [],
-        ))
-    }
-    let mut names = name.decoder()
+    let mut names = std.dns.name_decoder()
     let mut questions: List[Question] = if q == 0 {
         []
     } else {
         list.with_capacity(q)
     }
     for i in 0 .. q {
-        let owner = name.read(mut names, packet, mut at, n, true) ?=> BadName
+        let owner = std.dns.read_packet_name(mut names, packet, mut at, n, true) ?=> BadName
         if n - at < 4 {
             return Error(Short)
         }
@@ -379,15 +353,15 @@ fn insert_suffix(mut w: Writer, entry: Suffix) {
     w.used += 1
 }
 
-fn write_name(mut w: Writer, n: name.Name) {
-    let labels = name.wire_bytes(n)
+fn write_name(mut w: Writer, n: std.dns.Name) -> Result[(), Error] {
+    let labels = std.dns.checked_wire(n) ?=> BadName
     if labels[0] == 0 {
         list.push(mut w.out, 0u8)
-        return
+        return Ok(())
     }
     if !w.compress {
         list.append(mut w.out, labels)
-        return
+        return Ok(())
     }
     let total = list.len(labels)
     let base = list.len(w.out)
@@ -412,20 +386,20 @@ fn write_name(mut w: Writer, n: name.Name) {
             }
             at += 1 + int.widen(labels[at])
         }
-        return
+        return Ok(())
     }
     if total == w.q_len {
         let q_off: u64 = int.widen(w.q_off)
         if list.compare_bytes(list.slice(w.out, q_off, q_off + total), labels) == Equal {
             list.put_word_be(mut w.out, 0xc000 | w.q_off)
-            return
+            return Ok(())
         }
     }
     let hash0 = crc32c.update(0, labels)
     let len0: u16 = int.narrow(total)
     if let Some(off) = find_suffix(w, hash0, len0, labels) {
         list.put_word_be(mut w.out, 0xc000 | off)
-        return
+        return Ok(())
     }
     let mut pending: Inline[Suffix, 8] = [Suffix(hash: 0, length: 0, offset: 0); 8]
     let mut pcount = 0u64
@@ -444,7 +418,7 @@ fn write_name(mut w: Writer, n: name.Name) {
             for k in 0u64 .. pcount {
                 insert_suffix(mut w, pending[k])
             }
-            return
+            return Ok(())
         }
         if base + at < 16384 {
             if pcount == 8 {
@@ -463,6 +437,7 @@ fn write_name(mut w: Writer, n: name.Name) {
         let e = pending[k]
         insert_suffix(mut w, Suffix(hash: e.hash, length: e.length, offset: 0x8000 | e.offset))
     }
+    Ok(())
 }
 
 fn pack_u16_pair(hi: u16, lo: u16) -> u32 noalloc {
@@ -486,11 +461,11 @@ fn write_records(mut w: Writer, records: List[Record], additional: bool) -> Resu
                 if r.class != 1 {
                     return Error(TypedRecord)
                 }
-                write_name(mut w, r.owner)
+                write_name(mut w, r.owner)?
                 list.put_word_be(mut w.out, pack_rr_head(1, 1, r.ttl))
                 list.put_word_be(mut w.out, 4u16)
                 list.put_word_be(mut w.out, v)
-                if list.len(w.out) > MAX_MESSAGE {
+                if list.len(w.out) > std.dns.MAX_MESSAGE {
                     return Error(TooLarge)
                 }
             },
@@ -498,32 +473,29 @@ fn write_records(mut w: Writer, records: List[Record], additional: bool) -> Resu
                 if r.class != 1 {
                     return Error(TypedRecord)
                 }
-                write_name(mut w, r.owner)
+                write_name(mut w, r.owner)?
                 list.put_word_be(mut w.out, pack_rr_head(28, 1, r.ttl))
                 list.put_word_be(mut w.out, 16u16)
                 list.put_word_be(mut w.out, hi)
                 list.put_word_be(mut w.out, lo)
-                if list.len(w.out) > MAX_MESSAGE {
+                if list.len(w.out) > std.dns.MAX_MESSAGE {
                     return Error(TooLarge)
                 }
             },
             _ => {
                 let code = kind(r.data)
                 if code == 41 {
-                    if opt
-                        || !additional
-                        || list.len(name.wire_bytes(r.owner)) != 1
-                        || (r.ttl & 0x00ff0000) != 0 {
+                    if opt || !additional || r.owner.wire != b"\x00" || (r.ttl & 0x00ff0000) != 0 {
                         return Error(InvalidOpt)
                     }
                     opt = true
                 }
-                write_name(mut w, r.owner)
+                write_name(mut w, r.owner)?
                 list.put_word_be(mut w.out, pack_rr_head(code, r.class, r.ttl))
                 let at = list.len(w.out)
                 list.put_word_be(mut w.out, 0u16)
                 write_data(mut w, r.data, r.class)?
-                if list.len(w.out) > MAX_MESSAGE {
+                if list.len(w.out) > std.dns.MAX_MESSAGE {
                     return Error(TooLarge)
                 }
                 let length = list.len(w.out) - at - 2
@@ -550,7 +522,7 @@ pub fn encode(m: Message, compress: bool) -> Result[Bytes, Error] {
     let records = a + ns + ar
     if q == 1 && records == 0 {
         let q0 = view m.questions[0]
-        let owner = name.wire_bytes(q0.owner)
+        let owner = std.dns.checked_wire(q0.owner) ?=> BadName
         let mut out: Bytes = list.with_capacity(16 + list.len(owner))
         list.put_word_be(mut out, h0)
         list.put_word_be(mut out, h1)
@@ -561,12 +533,15 @@ pub fn encode(m: Message, compress: bool) -> Result[Bytes, Error] {
     if q == 1 && a == 0 && ns == 0 && ar == 1 {
         let opt_r = view m.additional[0]
         if let Opt(fields) = view opt_r.data {
-            if list.len(name.wire_bytes(opt_r.owner)) != 1 || (opt_r.ttl & 0x00ff0000) != 0 {
+            if opt_r.owner.wire != b"\x00" || (opt_r.ttl & 0x00ff0000) != 0 {
                 return Error(InvalidOpt)
             }
             let q0 = view m.questions[0]
-            let owner = name.wire_bytes(q0.owner)
-            let cap = std.order.min(MAX_MESSAGE, 27 + list.len(owner) + 16 * list.len(fields))
+            let owner = std.dns.checked_wire(q0.owner) ?=> BadName
+            let cap = std.order.min(
+                std.dns.MAX_MESSAGE,
+                27 + list.len(owner) + 16 * list.len(fields),
+            )
             let mut out: Bytes = list.with_capacity(cap)
             list.put_word_be(mut out, h0)
             list.put_word_be(mut out, h1)
@@ -577,7 +552,7 @@ pub fn encode(m: Message, compress: bool) -> Result[Bytes, Error] {
             let at = list.len(out)
             list.put_word_be(mut out, 0u16)
             write_fields(mut out, fields)?
-            if list.len(out) > MAX_MESSAGE {
+            if list.len(out) > std.dns.MAX_MESSAGE {
                 return Error(TooLarge)
             }
             let length = list.len(out) - at - 2
@@ -585,7 +560,7 @@ pub fn encode(m: Message, compress: bool) -> Result[Bytes, Error] {
             return Ok(take out)
         }
     }
-    let capacity = std.order.min(MAX_MESSAGE, 12 + 32 * (q + records))
+    let capacity = std.order.min(std.dns.MAX_MESSAGE, 12 + 32 * (q + records))
     let suffixes = if compress && q + records >= 12 {
         table(int.next_power_of_two(std.order.min(4096, 2 * (q + records))))
     } else {
@@ -603,9 +578,9 @@ pub fn encode(m: Message, compress: bool) -> Result[Bytes, Error] {
     list.put_word_be(mut w.out, h0)
     list.put_word_be(mut w.out, h1)
     for item in m.questions {
-        write_name(mut w, item.owner)
+        write_name(mut w, item.owner)?
         list.put_word_be(mut w.out, pack_u16_pair(item.kind, item.class))
-        if list.len(w.out) > MAX_MESSAGE {
+        if list.len(w.out) > std.dns.MAX_MESSAGE {
             return Error(TooLarge)
         }
     }

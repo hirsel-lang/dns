@@ -73,7 +73,7 @@ fn check_service(s: Service) -> Result[(), Error] {
     for i in 0u64 .. list.len(s.params) {
         let p = view s.params[i]
         let n = list.len(p.value)
-        if n > MAX_MESSAGE || total + n + 4 > MAX_MESSAGE {
+        if n > std.dns.MAX_MESSAGE || total + n + 4 > std.dns.MAX_MESSAGE {
             return Error(TooLarge)
         }
         total += n + 4
@@ -142,7 +142,7 @@ fn read_fields(m: Bytes, start: u64, end: u64) -> Result[List[Field], Error] {
 
 fn read_data(
     m: Bytes,
-    mut names: name.Decoder,
+    mut names: std.dns.NameDecoder,
     code: u16,
     class: u16,
     start: u64,
@@ -158,7 +158,7 @@ fn read_data(
         }
     }
     if !typed(code, class) || update_marker(code, class, n) {
-        name.register_opaque(mut names, start, end)
+        std.dns.register_opaque(mut names, start, end)
         return Ok(Opaque(kind: code, data: clone(list.slice(m, start, end))))
     }
     let mut at = start
@@ -175,7 +175,7 @@ fn read_data(
                 return Error(RecordLength)
             }
             at += prefix
-            let target = name.read(mut names, m, mut at, end, true) ?=> BadName
+            let target = std.dns.read_packet_name(mut names, m, mut at, end, true) ?=> BadName
             if at != end {
                 return Error(RecordLength)
             }
@@ -195,8 +195,8 @@ fn read_data(
             )
         },
         6 => {
-            let primary = name.read(mut names, m, mut at, end, true) ?=> BadName
-            let mailbox = name.read(mut names, m, mut at, end, true) ?=> BadName
+            let primary = std.dns.read_packet_name(mut names, m, mut at, end, true) ?=> BadName
+            let mailbox = std.dns.read_packet_name(mut names, m, mut at, end, true) ?=> BadName
             if end - at != 20 {
                 return Error(RecordLength)
             }
@@ -230,7 +230,7 @@ fn read_data(
         41 => Ok(Opt(read_fields(m, at, end)?)),
         64 | 65 if n >= 3 => {
             at += 2
-            let target = name.read(mut names, m, mut at, end, false) ?=> BadName
+            let target = std.dns.read_packet_name(mut names, m, mut at, end, false) ?=> BadName
             let service = Service(
                 priority: list.word_be(m, start),
                 target: take target,
@@ -260,7 +260,8 @@ fn read_data(
 }
 
 fn append(mut out: Bytes, data: Bytes) -> Result[(), Error] {
-    if list.len(data) > MAX_MESSAGE || list.len(out) + list.len(data) > MAX_MESSAGE {
+    if list.len(data) > std.dns.MAX_MESSAGE
+        || list.len(out) + list.len(data) > std.dns.MAX_MESSAGE {
         return Error(TooLarge)
     }
     list.append(mut out, data)
@@ -270,7 +271,7 @@ fn append(mut out: Bytes, data: Bytes) -> Result[(), Error] {
 fn write_fields(mut out: Bytes, fields: List[Field]) -> Result[(), Error] {
     for f in fields {
         let n = list.len(f.value)
-        if n > MAX_MESSAGE || list.len(out) + 4 + n > MAX_MESSAGE {
+        if n > std.dns.MAX_MESSAGE || list.len(out) + 4 + n > std.dns.MAX_MESSAGE {
             return Error(TooLarge)
         }
         list.put_word_be(mut out, pack_u16_pair(f.code, int.truncate(n)))
@@ -294,15 +295,15 @@ fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
             list.put_word_be(mut w.out, hi)
             list.put_word_be(mut w.out, lo)
         },
-        Ns(target) | Cname(target) | Ptr(target) => write_name(mut w, target),
+        Ns(target) | Cname(target) | Ptr(target) => write_name(mut w, target)?,
         Mx(preference: p, exchange: target) => {
             list.put_word_be(mut w.out, p)
-            write_name(mut w, target)
+            write_name(mut w, target)?
         },
         Srv(priority: p, weight: weight, port: port, target: target) => {
             list.put_word_be(mut w.out, pack_u16_pair(p, weight))
             list.put_word_be(mut w.out, port)
-            list.append(mut w.out, name.wire_bytes(target))
+            list.append(mut w.out, std.dns.checked_wire(target) ?=> BadName)
         },
         Soa(
             primary: server,
@@ -313,8 +314,8 @@ fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
             expire: expire,
             minimum: minimum,
         ) => {
-            write_name(mut w, server)
-            write_name(mut w, mailbox)
+            write_name(mut w, server)?
+            write_name(mut w, mailbox)?
             let s64: u64 = int.widen(serial)
             let r64: u64 = int.widen(refresh)
             let rt64: u64 = int.widen(retry)
@@ -347,7 +348,7 @@ fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
         Svcb(s) | Https(s) => {
             check_service(s)?
             list.put_word_be(mut w.out, s.priority)
-            list.append(mut w.out, name.wire_bytes(s.target))
+            list.append(mut w.out, std.dns.checked_wire(s.target) ?=> BadName)
             write_fields(mut w.out, s.params)?
         },
         Opt(fields) => write_fields(mut w.out, fields)?,

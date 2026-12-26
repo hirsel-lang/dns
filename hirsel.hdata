@@ -5,12 +5,7 @@ pkg_v1.Package(
     description: Some("DNS names, compressed wire messages, EDNS and DNS over HTTPS framing."),
     topics: Some(["dns", "doh", "edns", "rfc1035", "rfc8484"]),
     charge: ChargeV1,
-    sources: [
-        ("name.hirsel", "name"),
-        ("wire.hirsel", "wire"),
-        ("rdata.hirsel", "wire"),
-        ("doh.hirsel", "doh"),
-    ],
+    sources: [("wire.hirsel", "wire"), ("rdata.hirsel", "wire"), ("doh.hirsel", "doh")],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
         sources: [("laws.hirsel", "laws")],
