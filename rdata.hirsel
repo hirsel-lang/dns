@@ -31,11 +31,20 @@ fn update_marker(code: u16, class: u16, length: u64) -> bool noalloc {
 }
 
 fn caa_tag(tag: Bytes) -> bool noalloc {
-    if list.len(tag) == 0 || list.len(tag) > 255 {
+    let n = list.len(tag)
+    if n == 0 || n > 255 {
         return false
     }
     for b in tag {
-        if !int.is_ascii_alpha(b) && !int.is_ascii_digit(b) {
+        if b >= 128 {
+            return false
+        }
+        let mask = if b < 64 {
+            0x03ff000000000000u64
+        } else {
+            0x07fffffe07fffffeu64
+        }
+        if ((mask >> int.widen(b & 63)) & 1) == 0 {
             return false
         }
     }
@@ -109,14 +118,18 @@ fn check_service(s: Service) -> Result[(), Error] {
 }
 
 fn read_fields(m: Bytes, start: u64, end: u64) -> Result[List[Field], Error] {
+    if start == end {
+        return Ok([])
+    }
     let mut at = start
-    let mut fields: List[Field] = list.with_capacity(std.order.min(4, (end - start) / 4))
+    let mut fields: List[Field] = list.with_capacity(std.order.min(4, (end - start) >> 2))
     while at < end {
         if end - at < 4 {
             return Error(RecordLength)
         }
-        let code: u16 = list.word_be(m, at)
-        let n: u64 = int.widen(list.word_be::[u16](m, at + 2))
+        let head: u32 = list.word_be(m, at)
+        let code: u16 = int.truncate(head >> 16)
+        let n: u64 = int.widen(head & 0xffff)
         at += 4
         if n > end - at {
             return Error(RecordLength)
@@ -135,11 +148,19 @@ fn read_data(
     start: u64,
     end: u64,
 ) -> Result[Rdata, Error] {
-    if !typed(code, class) || update_marker(code, class, end - start) {
+    let n = end - start
+    if class == 1 {
+        if code == 1 && n == 4 {
+            return Ok(A(list.word_be(m, start)))
+        }
+        if code == 28 && n == 16 {
+            return Ok(Aaaa(list.word_be(m, start), list.word_be(m, start + 8)))
+        }
+    }
+    if !typed(code, class) || update_marker(code, class, n) {
         name.register_opaque(mut names, start, end)
         return Ok(Opaque(kind: code, data: clone(list.slice(m, start, end))))
     }
-    let n = end - start
     let mut at = start
     match code {
         1 if n == 4 => Ok(A(list.word_be(m, start))),
@@ -190,8 +211,11 @@ fn read_data(
             ))
         },
         16 if n > 0 => {
-            let count = std.order.min(4, n / (1 + int.widen(m[at])))
-            let mut strings: List[Bytes] = list.with_capacity(count)
+            let first: u64 = int.widen(m[at])
+            if 1 + first == n {
+                return Ok(Txt([clone(list.slice(m, at + 1, end))]))
+            }
+            let mut strings: List[Bytes] = list.with_capacity(4)
             while at < end {
                 let size: u64 = int.widen(m[at])
                 at += 1
@@ -245,28 +269,28 @@ fn append(mut out: Bytes, data: Bytes) -> Result[(), Error] {
 
 fn write_fields(mut out: Bytes, fields: List[Field]) -> Result[(), Error] {
     for f in fields {
-        list.put_word_be(mut out, f.code)
-        list.put_word_be::[u16](mut out, int.truncate(list.len(f.value)))
-        append(mut out, f.value)?
+        let n = list.len(f.value)
+        if n > MAX_MESSAGE || list.len(out) + 4 + n > MAX_MESSAGE {
+            return Error(TooLarge)
+        }
+        list.put_word_be(mut out, pack_u16_pair(f.code, int.truncate(n)))
+        list.append(mut out, f.value)
     }
     Ok(())
 }
 
 fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
     match data {
-        Opaque(kind: code, data: raw) => {
-            if typed(code, class) && !update_marker(code, class, list.len(raw)) {
+        A(v) => {
+            if class != 1 {
                 return Error(TypedRecord)
             }
-            return append(mut w.out, raw)
+            list.put_word_be(mut w.out, v)
         },
-        _ => if !typed(kind(data), class) {
-            return Error(TypedRecord)
-        },
-    }
-    match data {
-        A(v) => list.put_word_be(mut w.out, v),
         Aaaa(hi, lo) => {
+            if class != 1 {
+                return Error(TypedRecord)
+            }
             list.put_word_be(mut w.out, hi)
             list.put_word_be(mut w.out, lo)
         },
@@ -276,8 +300,7 @@ fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
             write_name(mut w, target)
         },
         Srv(priority: p, weight: weight, port: port, target: target) => {
-            list.put_word_be(mut w.out, p)
-            list.put_word_be(mut w.out, weight)
+            list.put_word_be(mut w.out, pack_u16_pair(p, weight))
             list.put_word_be(mut w.out, port)
             list.append(mut w.out, name.wire_bytes(target))
         },
@@ -292,10 +315,12 @@ fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
         ) => {
             write_name(mut w, server)
             write_name(mut w, mailbox)
-            list.put_word_be(mut w.out, serial)
-            list.put_word_be(mut w.out, refresh)
-            list.put_word_be(mut w.out, retry)
-            list.put_word_be(mut w.out, expire)
+            let s64: u64 = int.widen(serial)
+            let r64: u64 = int.widen(refresh)
+            let rt64: u64 = int.widen(retry)
+            let e64: u64 = int.widen(expire)
+            list.put_word_be(mut w.out, (s64 << 32) | r64)
+            list.put_word_be(mut w.out, (rt64 << 32) | e64)
             list.put_word_be(mut w.out, minimum)
         },
         Txt(strings) => {
@@ -326,7 +351,12 @@ fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
             write_fields(mut w.out, s.params)?
         },
         Opt(fields) => write_fields(mut w.out, fields)?,
-        Opaque(..) => (),
+        Opaque(kind: code, data: raw) => {
+            if typed(code, class) && !update_marker(code, class, list.len(raw)) {
+                return Error(TypedRecord)
+            }
+            return append(mut w.out, raw)
+        },
     }
     Ok(())
 }

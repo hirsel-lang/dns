@@ -129,6 +129,9 @@ fn read_records(
     count: u64,
     additional: bool,
 ) -> Result[List[Record], Error] {
+    if count == 0 {
+        return Ok([])
+    }
     let mut records: List[Record] = list.with_capacity(count)
     let mut opt = false
     let n = list.len(packet)
@@ -138,9 +141,10 @@ fn read_records(
         if n - at < 10 {
             return Error(Short)
         }
-        let kind: u16 = list.word_be(packet, at)
-        let class: u16 = list.word_be(packet, at + 2)
-        let ttl: u32 = list.word_be(packet, at + 4)
+        let head: u64 = list.word_be(packet, at)
+        let kind: u16 = int.truncate(head >> 48)
+        let class: u16 = int.truncate(head >> 32)
+        let ttl: u32 = int.truncate(head)
         let length: u64 = int.widen(list.word_be::[u16](packet, at + 8))
         if kind == 41 {
             if opt || !additional || packet[start] != 0 || (ttl & 0x00ff0000) != 0 {
@@ -169,27 +173,58 @@ pub fn decode(packet: Bytes) -> Result[Message, Error] {
     if n < 12 {
         return Error(Short)
     }
-    let q: u64 = int.widen(list.word_be::[u16](packet, 4))
-    let a: u64 = int.widen(list.word_be::[u16](packet, 6))
-    let ns: u64 = int.widen(list.word_be::[u16](packet, 8))
-    let ar: u64 = int.widen(list.word_be::[u16](packet, 10))
+    let counts: u64 = list.word_be(packet, 4)
+    let q: u64 = counts >> 48
+    let a: u64 = (counts >> 32) & 0xffff
+    let ns: u64 = (counts >> 16) & 0xffff
+    let ar: u64 = counts & 0xffff
     if 5 * q + 11 * (a + ns + ar) > n - 12 {
         return Error(Counts)
     }
     let mut at = 12u64
+    if q == 1 && (a | ns | ar) == 0 {
+        let owner = name.read_single(packet, mut at, n) ?=> BadName
+        if n - at < 4 {
+            return Error(Short)
+        }
+        if at + 4 != n {
+            return Error(Trailing)
+        }
+        let head: u32 = list.word_be(packet, 0)
+        let qmeta: u32 = list.word_be(packet, at)
+        return Ok(Message(
+            id: int.truncate(head >> 16),
+            flags: int.truncate(head),
+            questions: [
+                Question(
+                    owner: take owner,
+                    kind: int.truncate(qmeta >> 16),
+                    class: int.truncate(qmeta),
+                ),
+            ],
+            answers: [],
+            authorities: [],
+            additional: [],
+        ))
+    }
     let mut names = name.decoder()
-    let mut questions: List[Question] = list.with_capacity(q)
+    let mut questions: List[Question] = if q == 0 {
+        []
+    } else {
+        list.with_capacity(q)
+    }
     for i in 0 .. q {
         let owner = name.read(mut names, packet, mut at, n, true) ?=> BadName
         if n - at < 4 {
             return Error(Short)
         }
+        let qmeta: u32 = list.word_be(packet, at)
         list.push(
             mut questions,
             Question(
                 owner: take owner,
-                kind: list.word_be(packet, at),
-                class: list.word_be(packet, at + 2),
+                kind: int.truncate(qmeta >> 16),
+                class: int.truncate(qmeta),
             ),
         )
         at += 4
@@ -200,9 +235,10 @@ pub fn decode(packet: Bytes) -> Result[Message, Error] {
     if at != n {
         return Error(Trailing)
     }
+    let head: u32 = list.word_be(packet, 0)
     Ok(Message(
-        id: list.word_be(packet, 0),
-        flags: list.word_be(packet, 2),
+        id: int.truncate(head >> 16),
+        flags: int.truncate(head),
         questions: take questions,
         answers: take answers,
         authorities: take authorities,
@@ -218,12 +254,31 @@ type Suffix: plain {
 
 type Writer {
     out: Bytes,
+    small: Inline[Suffix, 32],
     suffixes: List[Suffix],
-    used: u64
+    used: u64,
+    q_len: u64,
+    q_off: u16,
+    compress: bool
 }
 
 fn table(size: u64) -> List[Suffix] {
     std.list.filled(size, Suffix(hash: 0, length: 0, offset: 0))
+}
+
+fn spill_small(mut w: Writer) {
+    let mut larger = table(64)
+    for i in 0u64 .. 32 {
+        let entry = w.small[i]
+        if entry.offset != 0 {
+            let mut slot: u64 = int.widen(entry.hash) & 63
+            while larger[slot].offset != 0 {
+                slot = (slot + 1) & 63
+            }
+            larger[slot] = entry
+        }
+    }
+    w.suffixes = take larger
 }
 
 fn grow(mut w: Writer) {
@@ -241,13 +296,21 @@ fn grow(mut w: Writer) {
     w.suffixes = take larger
 }
 
-fn same_suffix(packet: Bytes, offset: u16, suffix: Bytes) -> bool noalloc {
-    let mut pos: u64 = int.widen(offset)
+fn same_suffix(packet: Bytes, entry_offset: u16, suffix: Bytes) -> bool noalloc {
+    let off: u64 = int.widen(entry_offset & 0x3fff)
+    if (entry_offset & 0x8000) != 0 {
+        return list.compare_bytes(list.slice(packet, off, off + list.len(suffix)), suffix) == Equal
+    }
+    let mut pos = off
     let mut at = 0u64
     loop {
         let start = pos
-        while packet[pos] < 0xc0 && packet[pos] != 0 {
-            pos += 1 + int.widen(packet[pos])
+        loop {
+            let b = packet[pos]
+            if b >= 0xc0 || b == 0 {
+                break
+            }
+            pos += 1 + int.widen(b)
         }
         let end = at + pos - start
         if list.compare_bytes(list.slice(packet, start, pos), list.slice(suffix, at, end))
@@ -262,71 +325,211 @@ fn same_suffix(packet: Bytes, offset: u16, suffix: Bytes) -> bool noalloc {
     }
 }
 
-fn write_name(mut w: Writer, n: name.Name) {
-    let labels = name.wire_bytes(n)
+fn find_suffix(w: Writer, hash: u32, length: u16, suffix: Bytes) -> Option[u16] noalloc {
     if list.is_empty(w.suffixes) {
-        list.append(mut w.out, labels)
-        return
-    }
-    let base = list.len(w.out)
-    let mut at = 0u64
-    while labels[at] != 0 {
-        let suffix = list.slice(labels, at, list.len(labels))
-        let hash = crc32c.update(0, suffix)
-        let length: u16 = int.narrow(list.len(suffix))
-        let mask = list.len(w.suffixes) - 1
-        let mut slot: u64 = int.widen(hash) & mask
-        while w.suffixes[slot].offset != 0 {
-            let entry = w.suffixes[slot]
+        let mut slot: u64 = int.widen(hash) & 31
+        while w.small[slot].offset != 0 {
+            let entry = w.small[slot]
             if entry.hash == hash
                 && entry.length == length
                 && same_suffix(w.out, entry.offset, suffix) {
-                if at != 0 {
-                    list.append(mut w.out, list.slice(labels, 0, at))
-                }
-                list.put_word_be(mut w.out, 0xc000 | entry.offset)
-                return
+                return Some(entry.offset & 0x3fff)
             }
-            slot = (slot + 1) & mask
+            slot = (slot + 1) & 31
+        }
+        return None
+    }
+    let mask = list.len(w.suffixes) - 1
+    let mut slot: u64 = int.widen(hash) & mask
+    while w.suffixes[slot].offset != 0 {
+        let entry = w.suffixes[slot]
+        if entry.hash == hash
+            && entry.length == length
+            && same_suffix(w.out, entry.offset, suffix) {
+            return Some(entry.offset & 0x3fff)
+        }
+        slot = (slot + 1) & mask
+    }
+    None
+}
+
+fn insert_suffix(mut w: Writer, entry: Suffix) {
+    if list.is_empty(w.suffixes) {
+        if w.used >= 24 {
+            spill_small(mut w)
+        } else {
+            let mut slot: u64 = int.widen(entry.hash) & 31
+            while w.small[slot].offset != 0 {
+                slot = (slot + 1) & 31
+            }
+            w.small[slot] = entry
+            w.used += 1
+            return
+        }
+    }
+    if w.used * 4 >= list.len(w.suffixes) * 3 {
+        grow(mut w)
+    }
+    let mask = list.len(w.suffixes) - 1
+    let mut slot: u64 = int.widen(entry.hash) & mask
+    while w.suffixes[slot].offset != 0 {
+        slot = (slot + 1) & mask
+    }
+    w.suffixes[slot] = entry
+    w.used += 1
+}
+
+fn write_name(mut w: Writer, n: name.Name) {
+    let labels = name.wire_bytes(n)
+    if labels[0] == 0 {
+        list.push(mut w.out, 0u8)
+        return
+    }
+    if !w.compress {
+        list.append(mut w.out, labels)
+        return
+    }
+    let total = list.len(labels)
+    let base = list.len(w.out)
+    if w.used == 0 {
+        list.append(mut w.out, labels)
+        if base < 16384 {
+            w.q_off = int.narrow(base)
+            w.q_len = total
+        }
+        let mut at = 0u64
+        while labels[at] != 0 {
+            if base + at < 16384 {
+                let suffix = list.slice(labels, at, total)
+                insert_suffix(
+                    mut w,
+                    Suffix(
+                        hash: crc32c.update(0, suffix),
+                        length: int.narrow(total - at),
+                        offset: 0x8000 | int.narrow(base + at),
+                    ),
+                )
+            }
+            at += 1 + int.widen(labels[at])
+        }
+        return
+    }
+    if total == w.q_len {
+        let q_off: u64 = int.widen(w.q_off)
+        if list.compare_bytes(list.slice(w.out, q_off, q_off + total), labels) == Equal {
+            list.put_word_be(mut w.out, 0xc000 | w.q_off)
+            return
+        }
+    }
+    let hash0 = crc32c.update(0, labels)
+    let len0: u16 = int.narrow(total)
+    if let Some(off) = find_suffix(w, hash0, len0, labels) {
+        list.put_word_be(mut w.out, 0xc000 | off)
+        return
+    }
+    let mut pending: Inline[Suffix, 8] = [Suffix(hash: 0, length: 0, offset: 0); 8]
+    let mut pcount = 0u64
+    if base < 16384 {
+        pending[0] = Suffix(hash: hash0, length: len0, offset: int.narrow(base))
+        pcount = 1
+    }
+    let mut at: u64 = 1 + int.widen(labels[0])
+    while labels[at] != 0 {
+        let suffix = list.slice(labels, at, total)
+        let hash = crc32c.update(0, suffix)
+        let length: u16 = int.narrow(total - at)
+        if let Some(off) = find_suffix(w, hash, length, suffix) {
+            list.append(mut w.out, list.slice(labels, 0, at))
+            list.put_word_be(mut w.out, 0xc000 | off)
+            for k in 0u64 .. pcount {
+                insert_suffix(mut w, pending[k])
+            }
+            return
         }
         if base + at < 16384 {
-            w.suffixes[slot] = Suffix(hash, length, offset: int.narrow(base + at))
-            w.used += 1
-            if w.used * 4 >= list.len(w.suffixes) * 3 {
-                grow(mut w)
+            if pcount == 8 {
+                for k in 0u64 .. 8 {
+                    insert_suffix(mut w, pending[k])
+                }
+                pcount = 0
             }
+            pending[pcount] = Suffix(hash, length, offset: int.narrow(base + at))
+            pcount += 1
         }
         at += 1 + int.widen(labels[at])
     }
     list.append(mut w.out, labels)
+    for k in 0u64 .. pcount {
+        let e = pending[k]
+        insert_suffix(mut w, Suffix(hash: e.hash, length: e.length, offset: 0x8000 | e.offset))
+    }
+}
+
+fn pack_u16_pair(hi: u16, lo: u16) -> u32 noalloc {
+    let a: u32 = int.widen(hi)
+    let b: u32 = int.widen(lo)
+    (a << 16) | b
+}
+
+fn pack_rr_head(code: u16, class: u16, ttl: u32) -> u64 noalloc {
+    let a: u64 = int.widen(code)
+    let b: u64 = int.widen(class)
+    let c: u64 = int.widen(ttl)
+    (a << 48) | (b << 32) | c
 }
 
 fn write_records(mut w: Writer, records: List[Record], additional: bool) -> Result[(), Error] {
     let mut opt = false
     for r in records {
-        let code = kind(r.data)
-        if code == 41 {
-            if opt
-                || !additional
-                || list.len(name.wire_bytes(r.owner)) != 1
-                || (r.ttl & 0x00ff0000) != 0 {
-                return Error(InvalidOpt)
-            }
-            opt = true
+        match r.data {
+            A(v) => {
+                if r.class != 1 {
+                    return Error(TypedRecord)
+                }
+                write_name(mut w, r.owner)
+                list.put_word_be(mut w.out, pack_rr_head(1, 1, r.ttl))
+                list.put_word_be(mut w.out, 4u16)
+                list.put_word_be(mut w.out, v)
+                if list.len(w.out) > MAX_MESSAGE {
+                    return Error(TooLarge)
+                }
+            },
+            Aaaa(hi, lo) => {
+                if r.class != 1 {
+                    return Error(TypedRecord)
+                }
+                write_name(mut w, r.owner)
+                list.put_word_be(mut w.out, pack_rr_head(28, 1, r.ttl))
+                list.put_word_be(mut w.out, 16u16)
+                list.put_word_be(mut w.out, hi)
+                list.put_word_be(mut w.out, lo)
+                if list.len(w.out) > MAX_MESSAGE {
+                    return Error(TooLarge)
+                }
+            },
+            _ => {
+                let code = kind(r.data)
+                if code == 41 {
+                    if opt
+                        || !additional
+                        || list.len(name.wire_bytes(r.owner)) != 1
+                        || (r.ttl & 0x00ff0000) != 0 {
+                        return Error(InvalidOpt)
+                    }
+                    opt = true
+                }
+                write_name(mut w, r.owner)
+                list.put_word_be(mut w.out, pack_rr_head(code, r.class, r.ttl))
+                let at = list.len(w.out)
+                list.put_word_be(mut w.out, 0u16)
+                write_data(mut w, r.data, r.class)?
+                if list.len(w.out) > MAX_MESSAGE {
+                    return Error(TooLarge)
+                }
+                let length = list.len(w.out) - at - 2
+                list.set_word_be::[u16](mut w.out, at, int.truncate(length))
+            },
         }
-        write_name(mut w, r.owner)
-        list.put_word_be(mut w.out, code)
-        list.put_word_be(mut w.out, r.class)
-        list.put_word_be(mut w.out, r.ttl)
-        let at = list.len(w.out)
-        list.put_word_be(mut w.out, 0u16)
-        write_data(mut w, r.data, r.class)?
-        if list.len(w.out) > MAX_MESSAGE {
-            return Error(TooLarge)
-        }
-        let length = list.len(w.out) - at - 2
-        w.out[at] = int.truncate(length >> 8)
-        w.out[at + 1] = int.truncate(length)
     }
     Ok(())
 }
@@ -334,35 +537,74 @@ fn write_records(mut w: Writer, records: List[Record], additional: bool) -> Resu
 /// Derive counts and RDLENGTHs, optionally compressing repeated suffixes.
 pub fn encode(m: Message, compress: bool) -> Result[Bytes, Error] {
     let q = list.len(m.questions)
-    let records = list.len(m.answers) + list.len(m.authorities) + list.len(m.additional)
-    let capacity = if q == 1 && records == 0 {
-        16 + list.len(name.wire_bytes(m.questions[0].owner))
-    } else {
-        std.order.min(MAX_MESSAGE, 12 + 32 * (q + records))
+    let a = list.len(m.answers)
+    let ns = list.len(m.authorities)
+    let ar = list.len(m.additional)
+    if (q | a | ns | ar) > 65535 {
+        return Error(Counts)
     }
-    let suffixes = if compress && (q > 1 || records != 0) {
-        table(int.next_power_of_two(std.order.max(16, std.order.min(4096, 2 * (q + records)))))
+    let id64: u64 = int.widen(m.id)
+    let flags64: u64 = int.widen(m.flags)
+    let h0: u64 = (id64 << 48) | (flags64 << 32) | (q << 16) | a
+    let h1: u32 = int.truncate((ns << 16) | ar)
+    let records = a + ns + ar
+    if q == 1 && records == 0 {
+        let q0 = view m.questions[0]
+        let owner = name.wire_bytes(q0.owner)
+        let mut out: Bytes = list.with_capacity(16 + list.len(owner))
+        list.put_word_be(mut out, h0)
+        list.put_word_be(mut out, h1)
+        list.append(mut out, owner)
+        list.put_word_be(mut out, pack_u16_pair(q0.kind, q0.class))
+        return Ok(take out)
+    }
+    if q == 1 && a == 0 && ns == 0 && ar == 1 {
+        let opt_r = view m.additional[0]
+        if let Opt(fields) = view opt_r.data {
+            if list.len(name.wire_bytes(opt_r.owner)) != 1 || (opt_r.ttl & 0x00ff0000) != 0 {
+                return Error(InvalidOpt)
+            }
+            let q0 = view m.questions[0]
+            let owner = name.wire_bytes(q0.owner)
+            let cap = std.order.min(MAX_MESSAGE, 27 + list.len(owner) + 16 * list.len(fields))
+            let mut out: Bytes = list.with_capacity(cap)
+            list.put_word_be(mut out, h0)
+            list.put_word_be(mut out, h1)
+            list.append(mut out, owner)
+            list.put_word_be(mut out, pack_u16_pair(q0.kind, q0.class))
+            list.push(mut out, 0u8)
+            list.put_word_be(mut out, pack_rr_head(41, opt_r.class, opt_r.ttl))
+            let at = list.len(out)
+            list.put_word_be(mut out, 0u16)
+            write_fields(mut out, fields)?
+            if list.len(out) > MAX_MESSAGE {
+                return Error(TooLarge)
+            }
+            let length = list.len(out) - at - 2
+            list.set_word_be::[u16](mut out, at, int.truncate(length))
+            return Ok(take out)
+        }
+    }
+    let capacity = std.order.min(MAX_MESSAGE, 12 + 32 * (q + records))
+    let suffixes = if compress && q + records >= 12 {
+        table(int.next_power_of_two(std.order.min(4096, 2 * (q + records))))
     } else {
         list.new()
     }
-    let mut w = Writer(out: list.with_capacity(capacity), suffixes: take suffixes, used: 0)
-    list.put_word_be(mut w.out, m.id)
-    list.put_word_be(mut w.out, m.flags)
-    for count in [
-        list.len(m.questions),
-        list.len(m.answers),
-        list.len(m.authorities),
-        list.len(m.additional),
-    ] {
-        if count > 65535 {
-            return Error(Counts)
-        }
-        list.put_word_be::[u16](mut w.out, int.truncate(count))
-    }
-    for q in m.questions {
-        write_name(mut w, q.owner)
-        list.put_word_be(mut w.out, q.kind)
-        list.put_word_be(mut w.out, q.class)
+    let mut w = Writer(
+        out: list.with_capacity(capacity),
+        small: [Suffix(hash: 0, length: 0, offset: 0); 32],
+        suffixes: take suffixes,
+        used: 0,
+        q_len: 0,
+        q_off: 0,
+        compress,
+    )
+    list.put_word_be(mut w.out, h0)
+    list.put_word_be(mut w.out, h1)
+    for item in m.questions {
+        write_name(mut w, item.owner)
+        list.put_word_be(mut w.out, pack_u16_pair(item.kind, item.class))
         if list.len(w.out) > MAX_MESSAGE {
             return Error(TooLarge)
         }

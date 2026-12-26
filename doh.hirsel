@@ -19,6 +19,9 @@ pub fn content_type() -> Bytes {
 }
 
 fn check_type(media: Bytes) -> Result[(), Error] {
+    if list.len(media) == 23 && std.http1.equal_ascii(media, b"application/dns-message") {
+        return Ok(())
+    }
     if list.len(media) > 65535 {
         return Error(ContentType)
     }
@@ -42,7 +45,8 @@ pub fn post(query: wire.Message) -> Result[Bytes, Error] {
 
 pub fn get(query: wire.Message) -> Result[String, Error] {
     let packet = post(query)?
-    let mut out = string.from("?dns=")
+    let mut out = string.with_capacity(5 + (list.len(packet) * 4 + 2) / 3)
+    string.push(mut out, "?dns=")
     std.base64.encode_url(mut out, packet, false)
     Ok(take out)
 }
@@ -63,11 +67,12 @@ pub fn parse_post(media: Bytes, body: Bytes) -> Result[wire.Message, Error] {
 /// Consume exactly the expansion of the URI template {?dns}.
 pub fn parse_get(query: String) -> Result[wire.Message, Error] {
     let b = string.as_bytes(query)
-    if list.len(b) > 87385 || !std.list.starts_with(b, b"?dns=") || list.len(b) == 5 {
+    let n = list.len(b)
+    if n > 87385 || !std.list.starts_with(b, b"?dns=") || n == 5 {
         return Error(Parameter)
     }
-    let mut packet: Bytes = list.new()
-    if !std.base64.decode_url(mut packet, list.slice(b, 5, list.len(b)), false) {
+    let mut packet: Bytes = list.with_capacity(((n - 5) * 3) >> 2)
+    if !std.base64.decode_url(mut packet, list.slice(b, 5, n), false) {
         return Error(Parameter)
     }
     request(packet)

@@ -14,7 +14,15 @@ pub fn wire_bytes(n: Name) -> View[Bytes] in n noalloc {
 }
 
 fn label_byte(b: u8) -> bool noalloc {
-    int.is_ascii_alpha(b) || int.is_ascii_digit(b) || b == b'-' || b == b'_'
+    if b >= 128 {
+        return false
+    }
+    let mask = if b < 64 {
+        0x03ff200000000000u64
+    } else {
+        0x07fffffe87fffffeu64
+    }
+    ((mask >> int.widen(b & 63)) & 1) != 0
 }
 
 /// Accept a final dot, root ".", service labels and decimal escapes for arbitrary octets.
@@ -27,11 +35,38 @@ pub fn parse(text: String) -> Result[Name, Error] {
     if n == 0 || n > 1016 {
         return Error(Text)
     }
-    let mut wire: Bytes = list.new()
+    let mut wire: Bytes = list.with_capacity(order.min(255, n + 2))
     let mut i = 0u64
     while i < n {
+        let label_start = i
+        let limit = order.min(n, label_start + 64)
+        while i < limit && label_byte(data[i]) {
+            i += 1
+        }
+        let run = i - label_start
+        if run == 64 {
+            return Error(Label)
+        }
+        if i == n || data[i] == b'.' {
+            if run == 0 {
+                return Error(Text)
+            }
+            if list.len(wire) + 1 + run > 254 {
+                return Error(NameLength)
+            }
+            list.push(mut wire, int.truncate(run))
+            list.append(mut wire, list.slice(data, label_start, i))
+            i += 1
+            continue
+        }
+        if data[i] != b'\\' {
+            return Error(Text)
+        }
         let start = list.len(wire)
         list.push(mut wire, 0u8)
+        if run > 0 {
+            list.append(mut wire, list.slice(data, label_start, i))
+        }
         while i < n && data[i] != b'.' {
             let b = data[i]
             i += 1
@@ -71,10 +106,41 @@ pub fn parse(text: String) -> Result[Name, Error] {
     Ok(Name(wire: take wire))
 }
 
+fn fold_ascii_word(word: u64) -> u64 noalloc {
+    let low = word & 0x7f7f7f7f7f7f7f7f
+    let at_least_a = int.wrapping_add(low, 0x3f3f3f3f3f3f3f3f)
+    let past_z = int.wrapping_add(low, 0x2525252525252525)
+    let upper = (at_least_a & ~past_z & ~word) & 0x8080808080808080
+    word | (upper >> 2)
+}
+
+fn fold_ascii_word32(word: u32) -> u32 noalloc {
+    let low = word & 0x7f7f7f7fu32
+    let at_least_a = int.wrapping_add(low, 0x3f3f3f3fu32)
+    let past_z = int.wrapping_add(low, 0x25252525u32)
+    let upper = (at_least_a & ~past_z & ~word) & 0x80808080u32
+    word | (upper >> 2)
+}
+
 pub fn normalize(n: Name) -> Name {
     let mut wire = clone(n.wire)
-    for i in 0u64 .. list.len(wire) {
-        wire[i] = int.to_ascii_lower(wire[i])
+    let len = list.len(wire)
+    if len >= 8 {
+        let last = len - 8
+        let mut i = 0u64
+        while i < last {
+            list.set_word_le(mut wire, i, fold_ascii_word(list.word_le(wire, i)))
+            i += 8
+        }
+        list.set_word_le(mut wire, last, fold_ascii_word(list.word_le(wire, last)))
+    } else if len >= 4 {
+        let last = len - 4
+        list.set_word_le(mut wire, 0, fold_ascii_word32(list.word_le(wire, 0)))
+        list.set_word_le(mut wire, last, fold_ascii_word32(list.word_le(wire, last)))
+    } else {
+        for i in 0u64 .. len {
+            wire[i] = int.to_ascii_lower(wire[i])
+        }
     }
     Name(wire: take wire)
 }
@@ -127,12 +193,20 @@ type Region {
 /// registered opaque regions can supply suffixes.
 pub opaque type Decoder {
     labels: Inline[u64, 8],
+    flat_start: u64,
+    flat_end: u64,
     overflow: List[u64],
     opaque_regions: List[Region]
 }
 
 pub fn decoder() -> Decoder {
-    Decoder(labels: [0; 8], overflow: list.new(), opaque_regions: list.new())
+    Decoder(
+        labels: [0; 8],
+        flat_start: 0,
+        flat_end: 0,
+        overflow: list.new(),
+        opaque_regions: list.new(),
+    )
 }
 
 fn mark_label(mut d: Decoder, at: u64) {
@@ -177,6 +251,9 @@ fn target_end(d: Decoder, target: u64, segment: u64) -> Option[u64] {
     if has_label(d, target) {
         return Some(segment)
     }
+    if list.is_empty(d.opaque_regions) {
+        return None
+    }
     let lo = list.partition_point(d.opaque_regions, target, ends_by)
     if lo == list.len(d.opaque_regions) || d.opaque_regions[lo].start > target {
         return None
@@ -184,25 +261,66 @@ fn target_end(d: Decoder, target: u64, segment: u64) -> Option[u64] {
     Some(order.min(segment, d.opaque_regions[lo].end))
 }
 
-/// Read one field within [at, end). Advance only past its in-place bytes.
-/// A jump lowers the read ceiling to the start of the current segment, so
-/// even a label that runs back into the pointer cannot create a loop.
-pub fn read(
-    mut d: Decoder,
-    packet: Bytes,
-    mut at: u64,
-    end: u64,
-    compressed: bool,
-) -> Result[Name, Error] {
-    if end > list.len(packet) || end > 65535 {
+pkg fn read_single(packet: Bytes, mut at: u64, end: u64) -> Result[Name, Error] {
+    if end > list.len(packet) || end > 65535 || at >= end {
         return Error(Short)
     }
-    let mut ceiling = end
-    let mut segment = at
+    if packet[at] == 0 {
+        at += 1
+        return Ok(root())
+    }
+    let start = at
     let mut pos = at
-    let mut next = at
-    let mut jumps = 0u64
-    let mut wire: Bytes = list.new()
+    loop {
+        if pos >= end {
+            return Error(Short)
+        }
+        let size: u64 = int.widen(packet[pos])
+        if size >= 192 {
+            if pos + 2 > end {
+                return Error(Short)
+            }
+            return Error(Pointer)
+        } else if size > 63 {
+            return Error(Label)
+        } else if size == 0 {
+            at = pos + 1
+            return Ok(Name(wire: clone(list.slice(packet, start, pos + 1))))
+        } else {
+            if pos + size + 1 > end {
+                return Error(Short)
+            }
+            if (pos - start) + size + 2 > 255 {
+                return Error(NameLength)
+            }
+            pos += size + 1
+        }
+    }
+}
+
+cold fn read_multi_segment(
+    d: Decoder,
+    packet: Bytes,
+    first_start: u64,
+    first_end: u64,
+    seg0: u64,
+    pos0: u64,
+    jumps0: u64,
+    compressed: bool,
+) -> Result[Bytes, Error] {
+    let mut wire: Bytes = list
+        .with_capacity(order.min(255, (first_end - first_start) + (pos0 - seg0) + 32))
+    list.append(mut wire, list.slice(packet, first_start, first_end))
+    list.append(mut wire, list.slice(packet, seg0, pos0))
+    let size0: u64 = int.widen(packet[pos0])
+    let target0 = ((size0 & 63) << 8) | int.widen(packet[pos0 + 1])
+    let Some(bound0) = target_end(d, target0, seg0) else {
+        return Error(Pointer)
+    }
+    let mut ceiling = bound0
+    let mut segment = target0
+    let mut pos = target0
+    let mut jumps = jumps0
     loop {
         if pos >= ceiling {
             return Error(Short)
@@ -219,9 +337,6 @@ pub fn read(
             let Some(bound) = target_end(d, target, segment) else {
                 return Error(Pointer)
             }
-            if jumps == 0 {
-                next = pos + 2
-            }
             jumps += 1
             if jumps > 127 {
                 return Error(PointerLimit)
@@ -236,10 +351,7 @@ pub fn read(
             return Error(Label)
         } else if size == 0 {
             list.append(mut wire, list.slice(packet, segment, pos + 1))
-            if jumps == 0 {
-                next = pos + 1
-            }
-            break
+            return Ok(take wire)
         } else {
             if pos + size + 1 > ceiling {
                 return Error(Short)
@@ -250,10 +362,161 @@ pub fn read(
             pos += size + 1
         }
     }
-    while at < next && at < 16384 {
-        mark_label(mut d, at)
-        at += 1 + int.widen(packet[at])
+}
+
+/// Read one field within [at, end). Advance only past its in-place bytes.
+/// A jump lowers the read ceiling to the start of the current segment, so
+/// even a label that runs back into the pointer cannot create a loop.
+pub fn read(
+    mut d: Decoder,
+    packet: Bytes,
+    mut at: u64,
+    end: u64,
+    compressed: bool,
+) -> Result[Name, Error] {
+    if end > list.len(packet) || end > 65535 || at >= end {
+        return Error(Short)
+    }
+    let first_b: u64 = int.widen(packet[at])
+    if first_b == 0 {
+        if at < 512 {
+            d.labels[at >> 6] |= 1u64 << (at & 63)
+        } else if at < 16384 {
+            mark_label(mut d, at)
+        }
+        at += 1
+        return Ok(root())
+    }
+    if first_b >= 192 && compressed && at + 2 <= end {
+        let target = ((first_b & 63) << 8) | int.widen(packet[at + 1])
+        if target >= d.flat_start
+            && target < d.flat_end
+            && d.flat_end <= at
+            && has_label(d, target) {
+            if at < 512 {
+                d.labels[at >> 6] |= 1u64 << (at & 63)
+            } else if at < 16384 {
+                mark_label(mut d, at)
+            }
+            at += 2
+            return Ok(Name(wire: clone(list.slice(packet, target, d.flat_end))))
+        }
+    }
+    let mut ceiling = end
+    let mut segment = at
+    let mut pos = at
+    let mut next = at
+    let mut jumps = 0u64
+    let mut first_start = 0u64
+    let mut first_end = 0u64
+    let mut prefix_len = 0u64
+    let out = loop {
+        if pos >= ceiling {
+            return Error(Short)
+        }
+        let size: u64 = int.widen(packet[pos])
+        if size >= 192 {
+            if pos + 2 > ceiling {
+                return Error(Short)
+            }
+            let target = ((size & 63) << 8) | int.widen(packet[pos + 1])
+            if !compressed || target >= segment {
+                return Error(Pointer)
+            }
+            if jumps == 0 {
+                next = pos + 2
+            }
+            jumps += 1
+            if jumps > 127 {
+                if let None = target_end(d, target, segment) {
+                    return Error(Pointer)
+                }
+                return Error(PointerLimit)
+            }
+            if target >= d.flat_start
+                && target < d.flat_end
+                && d.flat_end <= segment
+                && has_label(d, target) {
+                let tail_len = d.flat_end - target
+                let cur_len = pos - segment
+                if prefix_len + cur_len + tail_len > 255 {
+                    return Error(NameLength)
+                }
+                if first_end == 0 && cur_len == 0 {
+                    break clone(list.slice(packet, target, d.flat_end))
+                }
+                let mut buf: Bytes = list.with_capacity(prefix_len + cur_len + tail_len)
+                if first_end != 0 {
+                    list.append(mut buf, list.slice(packet, first_start, first_end))
+                }
+                if cur_len > 0 {
+                    list.append(mut buf, list.slice(packet, segment, pos))
+                }
+                list.append(mut buf, list.slice(packet, target, d.flat_end))
+                break take buf
+            }
+            let Some(bound) = target_end(d, target, segment) else {
+                return Error(Pointer)
+            }
+            if segment < pos {
+                if first_end == 0 {
+                    first_start = segment
+                    first_end = pos
+                    prefix_len = pos - segment
+                } else {
+                    break read_multi_segment(
+                        d,
+                        packet,
+                        first_start,
+                        first_end,
+                        segment,
+                        pos,
+                        jumps,
+                        compressed,
+                    )?
+                }
+            }
+            ceiling = bound
+            segment = target
+            pos = target
+        } else if size > 63 {
+            return Error(Label)
+        } else if size == 0 {
+            if jumps == 0 {
+                next = pos + 1
+                if d.flat_end == 0 {
+                    d.flat_start = at
+                    d.flat_end = next
+                }
+            }
+            if first_end == 0 {
+                break clone(list.slice(packet, segment, pos + 1))
+            }
+            let mut buf: Bytes = list.with_capacity(prefix_len + (pos + 1 - segment))
+            list.append(mut buf, list.slice(packet, first_start, first_end))
+            list.append(mut buf, list.slice(packet, segment, pos + 1))
+            break take buf
+        } else {
+            if pos + size + 1 > ceiling {
+                return Error(Short)
+            }
+            if prefix_len + (pos - segment) + size + 2 > 255 {
+                return Error(NameLength)
+            }
+            pos += size + 1
+        }
+    }
+    if next <= 512 {
+        while at < next {
+            d.labels[at >> 6] |= 1u64 << (at & 63)
+            at += 1 + int.widen(packet[at])
+        }
+    } else {
+        while at < next && at < 16384 {
+            mark_label(mut d, at)
+            at += 1 + int.widen(packet[at])
+        }
     }
     at = next
-    Ok(Name(wire: take wire))
+    Ok(Name(wire: take out))
 }
