@@ -92,24 +92,28 @@ pub fn append_text(n: Name, mut out: String) -> u64 {
         string.push(mut out, ".")
         return string.byte_len(out) - before
     }
+    string.reserve(mut out, list.len(n.wire) - 2)
     let mut at = 0u64
     while at < list.len(n.wire) && n.wire[at] != 0 {
         if at != 0 {
             string.push(mut out, ".")
         }
-        let len: u64 = int.widen(n.wire[at])
-        for i in at + 1 .. at + 1 + len {
-            let b = n.wire[i]
-            if label_byte(b) {
-                if let Some(c) = char.from_u32(int.widen(b)) {
-                    string.push_char(mut out, c)
-                }
-            } else {
+        let end = at + 1 + int.widen(n.wire[at])
+        at += 1
+        while at < end {
+            let start = at
+            while at < end && label_byte(n.wire[at]) {
+                at += 1
+            }
+            if at > start {
+                string.push(mut out, option.unwrap(string.view_utf8(list.slice(n.wire, start, at))))
+            }
+            if at < end {
                 string.push(mut out, "\\")
-                string.push_uint(mut out, int.widen(b), 10, 3, '0')
+                string.push_uint(mut out, int.widen(n.wire[at]), 10, 3, '0')
+                at += 1
             }
         }
-        at += 1 + len
     }
     string.byte_len(out) - before
 }
@@ -122,12 +126,38 @@ type Region {
 /// Start a fresh index for each packet. Only complete earlier names and
 /// registered opaque regions can supply suffixes.
 pub opaque type Decoder {
-    labels: Map[u64, bool],
+    labels: Inline[u64, 8],
+    overflow: List[u64],
     opaque_regions: List[Region]
 }
 
 pub fn decoder() -> Decoder {
-    Decoder(labels: map.new(), opaque_regions: list.new())
+    Decoder(labels: [0; 8], overflow: list.new(), opaque_regions: list.new())
+}
+
+fn mark_label(mut d: Decoder, at: u64) {
+    let word = at >> 6
+    let bit = 1u64 << (at & 63)
+    if word < 8 {
+        d.labels[word] |= bit
+    } else {
+        let index = word - 8
+        let count = list.len(d.overflow)
+        if index >= count {
+            list.fill(mut d.overflow, index + 1 - count, 0)
+        }
+        d.overflow[index] |= bit
+    }
+}
+
+fn has_label(d: Decoder, at: u64) -> bool noalloc {
+    let word = at >> 6
+    let bit = 1u64 << (at & 63)
+    if word < 8 {
+        return (d.labels[word] & bit) != 0
+    }
+    let index = word - 8
+    index < list.len(d.overflow) && (d.overflow[index] & bit) != 0
 }
 
 /// Let later pointers target [start, end), RDATA of a type the caller cannot
@@ -144,7 +174,7 @@ fn ends_by(r: Region, target: u64) -> bool noalloc {
 
 // Return the exclusive bound for a name starting at an allowed pointer target.
 fn target_end(d: Decoder, target: u64, segment: u64) -> Option[u64] {
-    if map.get(d.labels, target) != None {
+    if has_label(d, target) {
         return Some(segment)
     }
     let lo = list.partition_point(d.opaque_regions, target, ends_by)
@@ -196,13 +226,16 @@ pub fn read(
             if jumps > 127 {
                 return Error(PointerLimit)
             }
+            if segment < pos {
+                list.append(mut wire, list.slice(packet, segment, pos))
+            }
             ceiling = bound
             segment = target
             pos = target
         } else if size > 63 {
             return Error(Label)
         } else if size == 0 {
-            list.push(mut wire, 0u8)
+            list.append(mut wire, list.slice(packet, segment, pos + 1))
             if jumps == 0 {
                 next = pos + 1
             }
@@ -211,15 +244,14 @@ pub fn read(
             if pos + size + 1 > ceiling {
                 return Error(Short)
             }
-            if list.len(wire) + size + 2 > 255 {
+            if list.len(wire) + (pos - segment) + size + 2 > 255 {
                 return Error(NameLength)
             }
-            list.append(mut wire, list.slice(packet, pos, pos + size + 1))
             pos += size + 1
         }
     }
     while at < next && at < 16384 {
-        map.insert(mut d.labels, at, true)
+        mark_label(mut d, at)
         at += 1 + int.widen(packet[at])
     }
     at = next
