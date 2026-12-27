@@ -482,7 +482,18 @@ fn write_records(mut w: Writer, records: List[Record], additional: bool) -> Resu
                     return Error(TooLarge)
                 }
             },
-            _ => {
+            Cname(..)
+                | Ns(..)
+                | Ptr(..)
+                | Txt(..)
+                | Mx(..)
+                | Srv(..)
+                | Soa(..)
+                | Caa(..)
+                | Svcb(..)
+                | Https(..)
+                | Opt(..)
+                | Opaque(..) => {
                 let code = kind(r.data)
                 if code == 41 {
                     if opt || !additional || r.owner.wire != b"\x00" || (r.ttl & 0x00ff0000) != 0 {

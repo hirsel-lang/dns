@@ -635,7 +635,16 @@ fn reference_packet(m: wire.Message) -> Result[(), String] {
                 Ns(target) | Cname(target) => reference_name(mut out, mut seen, target),
                 A(ip) => list.put_word_be(mut out, ip),
                 Opaque(kind: _, data: raw) => list.append(mut out, raw),
-                _ => return Error("unsupported reference record"),
+                wire.Aaaa(..)
+                    | wire.Ptr(..)
+                    | wire.Txt(..)
+                    | wire.Mx(..)
+                    | wire.Srv(..)
+                    | wire.Soa(..)
+                    | wire.Caa(..)
+                    | wire.Svcb(..)
+                    | wire.Https(..)
+                    | wire.Opt(..) => return Error("unsupported reference record"),
             }
             list.set_word_be::[u16](mut out, at, int.narrow(list.len(out) - at - 2))
         }
