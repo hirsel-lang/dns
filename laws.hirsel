@@ -311,6 +311,49 @@ fn pointers_into_opaque_rdata() -> Result[(), String] {
     if let Ok(_) = wire.decode(packet) {
         return Error("name ran past the end of its opaque record")
     }
+    // Zeros in private records and root owner names. A pointer is good exactly
+    // when it meets one of those owners or falls inside a record's data.
+    let mut r = std.rand.new(1035, 0)
+    for _ in 0u64 .. 120 {
+        let mut long = hex("1234818000010000000000000000010001")
+        let mut good: List[(u64, u64)] = [(12u64, 13u64)]
+        let mut near: List[u64] = [11u64, 12u64, 13u64]
+        let mut count = 1u8
+        for _ in 0u64 .. 1 + std.rand.below(mut r, 9) {
+            let start = list.len(long)
+            let widest = [20u64, 200u64, 5000u64][std.rand.below(mut r, 3)]
+            let size = 1 + std.rand.below(mut r, widest)
+            list.append(mut long, hex("00ff00000100000000"))
+            list.put_word_be::[u16](mut long, int.narrow(size))
+            list.fill(mut long, size, 0u8)
+            list.push(mut good, (start, start + 1))
+            list.push(mut good, (start + 11, start + 11 + size))
+            for at in [start, start + 1, start + 10, start + 11, start + 10 + size] {
+                list.push(mut near, at)
+            }
+            count += 1
+        }
+        let owner = list.len(long)
+        list.push(mut good, (owner, owner + 1))
+        list.append(mut long, hex("0000050001000000000002c000"))
+        long[7] = count
+        for _ in 0u64 .. 30 {
+            list.push(mut near, std.rand.below(mut r, owner + 1))
+        }
+        for at in near {
+            if at < 16384 {
+                let last = list.len(long) - 2
+                list.set_word_be::[u16](mut long, last, 0xc000 | int.narrow(at))
+                let mut want = false
+                for (lo, hi) in good {
+                    want = want || at >= lo && at < hi
+                }
+                if result.is_ok(wire.decode(long)) != want {
+                    return Error("pointer to \(at) of \(owner)")
+                }
+            }
+        }
+    }
     Ok(())
 }
 

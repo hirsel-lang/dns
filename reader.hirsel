@@ -6,8 +6,8 @@ pub opaque type Reader {
     literal: bool,
     first_end: u64,
     records_at: u64,
-    regions: Inline[u32, 1366],
-    used: u64,
+    regions: Inline[u64, 256],
+    live: Inline[u64, 4],
 }
 
 pub fn reader() -> Reader noalloc {
@@ -18,8 +18,8 @@ pub fn reader() -> Reader noalloc {
         literal: false,
         first_end: 0,
         records_at: 0,
-        regions: [0; 1366],
-        used: 0,
+        regions: [0; 256],
+        live: [0; 4],
     )
 }
 
@@ -70,42 +70,66 @@ pub scoped type RecordView {
     data: DataView,
 }
 
-fn mark(mut r: Reader, at: u64) noalloc {
-    let i = at >> 6
+fn reach(mut r: Reader, i: u64) noalloc {
     while r.words <= i {
         r.labels[r.words] = 0
+        r.regions[r.words] = 0
         r.words += 1
+    }
+}
+
+fn mark(mut r: Reader, at: u64) noalloc {
+    let i = at >> 6
+    if r.words <= i {
+        reach(mut r, i)
     }
     r.labels[i] |= 1u64 << (at & 63)
 }
 
-// Each nonempty region starts below 16 KiB and consumes at least 12 bytes with its RR.
+// Marks where opaque RDATA starts. Its length is the word before it. A bit of
+// live is set for each word of regions that has one.
 fn register(mut r: Reader, start: u64, end: u64) noalloc {
     if start < 16384 && start < end {
-        r.regions[r.used] = int.truncate((start << 16) | end)
-        r.used += 1
+        let i = start >> 6
+        reach(mut r, i)
+        r.regions[i] |= 1u64 << (start & 63)
+        r.live[i >> 6] |= 1u64 << (i & 63)
     }
 }
 
-fn bound(r: Reader, target: u64, start: u64) -> u64 noalloc {
-    let i = target >> 6
-    if i < r.words && (r.labels[i] & (1u64 << (target & 63))) != 0 {
-        return start
-    }
-    let mut lo = 0u64
-    let mut hi = r.used
-    while lo < hi {
-        let mid = (lo + hi) >> 1
-        let span: u64 = int.widen(r.regions[mid])
-        if target < span >> 16 {
-            hi = mid
-        } else if target >= (span & 65535) {
-            lo = mid + 1
-        } else {
-            return std.order.min(start, span & 65535)
+fn top_bit(bits: u64) -> u64 noalloc {
+    63 - int.widen(int.leading_zeros(bits))
+}
+
+fn bound(r: Reader, m: Bytes, target: u64, start: u64) -> u64 noalloc {
+    let mut i = target >> 6
+    let mut starts = 0u64
+    if i < r.words {
+        if (r.labels[i] & (1u64 << (target & 63))) != 0 {
+            return start
         }
+        starts = r.regions[i] & (0xffffffffffffffffu64 >> (63 - (target & 63)))
     }
-    0
+    if starts == 0 {
+        let mut group = i >> 6
+        let mut words = r.live[group] & ((1u64 << (i & 63)) - 1)
+        while words == 0 {
+            if group == 0 {
+                return 0
+            }
+            group -= 1
+            words = r.live[group]
+        }
+        i = group * 64 + top_bit(words)
+        starts = r.regions[i]
+    }
+    let data = i * 64 + top_bit(starts)
+    let end = data + int.widen(list.word_be::[u16](m, data - 2))
+    if target < end {
+        std.order.min(start, end)
+    } else {
+        0
+    }
 }
 
 fn mark_previous(mut r: Reader, m: Bytes) noalloc {
@@ -156,7 +180,7 @@ fn scan_name(
                 if !compress || target >= start {
                     return Error(Pointer)
                 }
-                limit = bound(r, target, start)
+                limit = bound(r, m, target, start)
                 if limit == 0 {
                     return Error(Pointer)
                 }
@@ -251,7 +275,14 @@ pub fn copy_name(n: NameView, mut out: Bytes) {
 }
 
 fn own_name(n: NameView) -> std.dns.Name {
-    let mut out: Bytes = list.with_capacity(n.stop + 1 - n.start)
+    let mut size = n.stop + 1 - n.start
+    let mut hi = n.stop
+    while n.input[hi] != 0 {
+        let lo = pointer(n.input, hi)
+        hi = name_stop(n.input, lo)
+        size += hi - lo
+    }
+    let mut out: Bytes = list.with_capacity(size)
     copy_name(n, mut out)
     std.dns.Name(wire: take out)
 }
@@ -276,7 +307,7 @@ fn scan(mut r: Reader, packet: Bytes, known: Bytes) -> Result[(), Error] noalloc
     r.literal = false
     r.previous = 0
     r.words = 0
-    r.used = 0
+    r.live = [0; 4]
     let mut at = 12u64
     let mut first_end = 0u64
     if q != 0 {
