@@ -1,0 +1,473 @@
+/// Packet-local pointer targets. Reuse across reads. Returned views borrow only the input.
+pub opaque type Reader {
+    labels: Inline[u64, 256],
+    words: u64,
+    previous: u64,
+    literal: bool,
+    first_end: u64,
+    records_at: u64,
+    regions: Inline[u32, 1366],
+    used: u64,
+}
+
+pub fn reader() -> Reader noalloc {
+    Reader(
+        labels: [0; 256],
+        words: 0,
+        previous: 0,
+        literal: false,
+        first_end: 0,
+        records_at: 0,
+        regions: [0; 1366],
+        used: 0,
+    )
+}
+
+pub type Header: plain {
+    id: u16,
+    flags: u16,
+    questions: u16,
+    answers: u16,
+    authorities: u16,
+    additional: u16,
+}
+
+pub opaque scoped type Packet {
+    input: View[Bytes],
+    head: Header,
+    first_end: u64,
+    records_at: u64,
+}
+
+pub opaque scoped type NameView {
+    input: View[Bytes],
+    start: u64,
+    stop: u64,
+}
+
+pub scoped type QuestionView {
+    owner: NameView,
+    kind: u16,
+    class: u16,
+}
+
+pub type Section: key = Answers | Authorities | Additional
+
+pub opaque scoped type DataView {
+    input: View[Bytes],
+    start: u64,
+    end: u64,
+    kind: u16,
+    class: u16,
+}
+
+pub scoped type RecordView {
+    owner: NameView,
+    section: Section,
+    kind: u16,
+    class: u16,
+    ttl: u32,
+    data: DataView,
+}
+
+fn mark(mut r: Reader, at: u64) noalloc {
+    let i = at >> 6
+    while r.words <= i {
+        r.labels[r.words] = 0
+        r.words += 1
+    }
+    r.labels[i] |= 1u64 << (at & 63)
+}
+
+// Each nonempty region starts below 16 KiB and consumes at least 12 bytes with its RR.
+fn register(mut r: Reader, start: u64, end: u64) noalloc {
+    if start < 16384 && start < end {
+        r.regions[r.used] = int.truncate((start << 16) | end)
+        r.used += 1
+    }
+}
+
+fn bound(r: Reader, target: u64, start: u64) -> u64 noalloc {
+    let i = target >> 6
+    if i < r.words && (r.labels[i] & (1u64 << (target & 63))) != 0 {
+        return start
+    }
+    let mut lo = 0u64
+    let mut hi = r.used
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let span: u64 = int.widen(r.regions[mid])
+        if target < span >> 16 {
+            hi = mid
+        } else if target >= (span & 65535) {
+            lo = mid + 1
+        } else {
+            return std.order.min(start, span & 65535)
+        }
+    }
+    0
+}
+
+fn mark_previous(mut r: Reader, m: Bytes) noalloc {
+    let mut pos = r.previous
+    while pos < 16384 {
+        mark(mut r, pos)
+        let size: u64 = int.widen(m[pos])
+        if size == 0 || size >= 192 {
+            break
+        }
+        pos += size + 1
+    }
+}
+
+fn scan_name(
+    mut r: Reader,
+    m: Bytes,
+    mut at: u64,
+    end: u64,
+    compress: bool,
+) -> Result[(), std.dns.NameError] noalloc {
+    if r.previous != 0 {
+        mark_previous(mut r, m)
+    }
+    r.previous = at
+    let mut start = at
+    let mut limit = end
+    let mut prefix = 0u64
+    let mut jumps = 0u64
+    loop {
+        let mut pos = start
+        loop {
+            if pos >= limit {
+                return Error(Short)
+            }
+            let size: u64 = int.widen(m[pos])
+            if size == 0 {
+                if jumps == 0 {
+                    at = pos + 1
+                }
+                return Ok(())
+            }
+            if size >= 192 {
+                if pos + 2 > limit {
+                    return Error(Short)
+                }
+                let target = ((size & 63) << 8) | int.widen(m[pos + 1])
+                if !compress || target >= start {
+                    return Error(Pointer)
+                }
+                limit = bound(r, target, start)
+                if limit == 0 {
+                    return Error(Pointer)
+                }
+                if jumps == std.dns.MAX_POINTERS {
+                    return Error(PointerLimit)
+                }
+                if jumps == 0 {
+                    at = pos + 2
+                }
+                prefix += pos - start
+                start = target
+                jumps += 1
+                break
+            }
+            if size > 63 {
+                return Error(Label)
+            }
+            pos += size + 1
+            if pos > limit {
+                return Error(Short)
+            }
+            if prefix + (pos - start) >= 255 {
+                return Error(NameLength)
+            }
+        }
+    }
+}
+
+fn name_stop(m: Bytes, start: u64) -> u64 noalloc {
+    let mut pos = start
+    loop {
+        let size: u64 = int.widen(m[pos])
+        if size == 0 || size >= 192 {
+            return pos
+        }
+        pos += size + 1
+    }
+}
+
+fn past(m: Bytes, stop: u64) -> u64 noalloc {
+    if m[stop] == 0 {
+        stop + 1
+    } else {
+        stop + 2
+    }
+}
+
+fn pointer(m: Bytes, stop: u64) -> u64 noalloc {
+    int.widen(list.word_be::[u16](m, stop) & 0x3fff)
+}
+
+pub fn matches(n: NameView, known: std.dns.Name) -> bool noalloc {
+    let mut lo = n.start
+    let mut hi = n.stop
+    let mut at = 0u64
+    loop {
+        let literal = n.input[hi] == 0
+        let stop = if literal {
+            hi + 1
+        } else {
+            hi
+        }
+        let next = at + (stop - lo)
+        if next > list.len(known.wire)
+            || !std.http1.equal_ascii(
+                list.slice(n.input, lo, stop),
+                list.slice(known.wire, at, next),
+            ) {
+            return false
+        }
+        if literal {
+            return next == list.len(known.wire)
+        }
+        at = next
+        lo = pointer(n.input, hi)
+        hi = name_stop(n.input, lo)
+    }
+}
+
+pub fn copy_name(n: NameView, mut out: Bytes) {
+    let mut lo = n.start
+    let mut hi = n.stop
+    loop {
+        if n.input[hi] == 0 {
+            list.append(mut out, list.slice(n.input, lo, hi + 1))
+            return
+        }
+        list.append(mut out, list.slice(n.input, lo, hi))
+        lo = pointer(n.input, hi)
+        hi = name_stop(n.input, lo)
+    }
+}
+
+fn own_name(n: NameView) -> std.dns.Name {
+    let mut out: Bytes = list.with_capacity(n.stop + 1 - n.start)
+    copy_name(n, mut out)
+    std.dns.Name(wire: take out)
+}
+
+fn scan(mut r: Reader, packet: Bytes, known: Bytes) -> Result[(), Error] noalloc {
+    let n = list.len(packet)
+    if n > std.dns.MAX_MESSAGE {
+        return Error(TooLarge)
+    }
+    if n < 12 {
+        return Error(Short)
+    }
+    let counts: u64 = list.word_be(packet, 4)
+    let q = counts >> 48
+    let a = (counts >> 32) & 65535
+    let ns = (counts >> 16) & 65535
+    let ar = counts & 65535
+    let total = a + ns + ar
+    if 5 * q + 11 * total > n - 12 {
+        return Error(Counts)
+    }
+    r.literal = false
+    r.previous = 0
+    r.words = 0
+    r.used = 0
+    let mut at = 12u64
+    let mut first_end = 0u64
+    if q != 0 {
+        let size = list.len(known)
+        if size != 0 && size <= n - 12 && list.slice(packet, 12, 12 + size) == known {
+            r.previous = 12
+            at += size
+            r.literal = true
+        } else {
+            scan_name(mut r, packet, mut at, n, true) ?=> BadName
+        }
+        if n - at < 4 {
+            return Error(Short)
+        }
+        first_end = at
+        at += 4
+        for i in 1u64 .. q {
+            scan_name(mut r, packet, mut at, n, true) ?=> BadName
+            if n - at < 4 {
+                return Error(Short)
+            }
+            at += 4
+        }
+    }
+    let records_at = at
+    let mut opt = false
+    for i in 0u64 .. total {
+        let start = at
+        scan_name(mut r, packet, mut at, n, true) ?=> BadName
+        if n - at < 10 {
+            return Error(Short)
+        }
+        let head: u64 = list.word_be(packet, at)
+        let code: u16 = int.truncate(head >> 48)
+        let class: u16 = int.truncate(head >> 32)
+        if code == 41 {
+            if opt || i < a + ns || packet[start] != 0 || (head & 0x00ff0000) != 0 {
+                return Error(InvalidOpt)
+            }
+            opt = true
+        }
+        let length: u64 = int.widen(list.word_be::[u16](packet, at + 8))
+        at += 10
+        let end = at + length
+        if end > n {
+            return Error(RecordLength)
+        }
+        check_data(mut r, packet, code, class, at, end)?
+        at = end
+    }
+    if at != n {
+        return Error(Trailing)
+    }
+    r.first_end = first_end
+    r.records_at = records_at
+    Ok(())
+}
+
+pub fn read(mut r: Reader, packet: Bytes) -> Result[Packet, Error] in packet noalloc {
+    scan(mut r, packet, b"")?
+    let counts: u64 = list.word_be(packet, 4)
+    let h: u32 = list.word_be(packet, 0)
+    Ok(Packet(
+        input: view packet,
+        head: Header(
+            id: int.truncate(h >> 16),
+            flags: int.truncate(h),
+            questions: int.truncate(counts >> 48),
+            answers: int.truncate(counts >> 32),
+            authorities: int.truncate(counts >> 16),
+            additional: int.truncate(counts),
+        ),
+        first_end: r.first_end,
+        records_at: r.records_at,
+    ))
+}
+
+pub fn header(p: Packet) -> Header noalloc {
+    p.head
+}
+
+pub opaque scoped type Questions {
+    input: View[Bytes],
+    at: u64,
+    first_end: u64,
+    end: u64,
+}
+
+pub fn questions(p: Packet) -> Questions in p noalloc {
+    Questions(input: p.input, at: 12, first_end: p.first_end, end: p.records_at)
+}
+
+pub fn next_question(mut q: Questions) -> Option[QuestionView] in q noalloc {
+    let start = q.at
+    if start == q.end {
+        return None
+    }
+    let stop = if start == 12 {
+        q.first_end - 1
+    } else {
+        name_stop(q.input, start)
+    }
+    let end = past(q.input, stop)
+    q.at = end + 4
+    let meta: u32 = list.word_be(q.input, end)
+    Some(QuestionView(
+        owner: NameView(input: q.input, start, stop),
+        kind: int.truncate(meta >> 16),
+        class: int.truncate(meta),
+    ))
+}
+
+pub opaque scoped type Records {
+    input: View[Bytes],
+    at: u64,
+    answers: u16,
+    authorities: u16,
+}
+
+pub fn records(p: Packet) -> Records in p noalloc {
+    Records(
+        input: p.input,
+        at: p.records_at,
+        answers: p.head.answers,
+        authorities: p.head.authorities,
+    )
+}
+
+pub fn next_record(mut c: Records) -> Option[RecordView] in c noalloc {
+    if c.at == list.len(c.input) {
+        return None
+    }
+    let start = c.at
+    let stop = name_stop(c.input, start)
+    let end = past(c.input, stop)
+    let head: u64 = list.word_be(c.input, end)
+    let kind: u16 = int.truncate(head >> 48)
+    let class: u16 = int.truncate(head >> 32)
+    let section: Section = if c.answers > 0 {
+        c.answers -= 1
+        Answers
+    } else if c.authorities > 0 {
+        c.authorities -= 1
+        Authorities
+    } else {
+        Additional
+    }
+    c.at = end + 10 + int.widen(list.word_be::[u16](c.input, end + 8))
+    Some(RecordView(
+        owner: NameView(input: c.input, start, stop),
+        section,
+        kind,
+        class,
+        ttl: int.truncate(head),
+        data: DataView(input: c.input, start: end + 10, end: c.at, kind, class),
+    ))
+}
+
+pub fn raw(d: DataView) -> View[Bytes] in d noalloc {
+    list.slice(d.input, d.start, d.end)
+}
+
+pub fn decode(packet: Bytes) -> Result[Message, Error] {
+    let mut r = reader()
+    let p = read(mut r, packet)?
+    let h = p.head
+    let mut m = Message(
+        id: h.id,
+        flags: h.flags,
+        questions: list.with_capacity(int.widen(h.questions)),
+        answers: list.with_capacity(int.widen(h.answers)),
+        authorities: list.with_capacity(int.widen(h.authorities)),
+        additional: list.with_capacity(int.widen(h.additional)),
+    )
+    let mut qs = questions(p)
+    while let Some(q) = next_question(mut qs) {
+        list.push(mut m.questions, Question(owner: own_name(q.owner), kind: q.kind, class: q.class))
+    }
+    let mut rs = records(p)
+    while let Some(item) = next_record(mut rs) {
+        let rec = Record(
+            owner: own_name(item.owner),
+            class: item.class,
+            ttl: item.ttl,
+            data: materialize(item.data),
+        )
+        match item.section {
+            Answers => list.push(mut m.answers, take rec),
+            Authorities => list.push(mut m.authorities, take rec),
+            Additional => list.push(mut m.additional, take rec),
+        }
+    }
+    Ok(take m)
+}

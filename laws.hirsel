@@ -388,10 +388,23 @@ fn encoder_bounds_and_opaque_types() -> Result[(), String] {
     if wire.encode(m, true) != Error(TypedRecord) {
         return Error("opaque bypass of typed encoding")
     }
+    let mut w = wire.writer()
+    let mut batch: Bytes = b"prefix"
+    if wire.append_message(mut w, mut batch, m, true) != Error(TypedRecord) || batch != b"prefix" {
+        return Error("failed append left a partial packet")
+    }
     m.answers[0].data = Opaque(kind: 65000, data: std.list.filled(65494, 0x55u8))
     let mut b = wire.encode(m, true) ?=> |_| "65535-byte packet refused"
     if list.len(b) != 65535 || b[39] != 0xff || b[40] != 0xd6 || wire.decode(b) != Ok(clone(m)) {
         return Error("maximum packet length")
+    }
+    if wire.append_message(mut w, mut batch, m, true) != Ok(())
+        || list.slice(batch, 6, list.len(batch)) != b
+        || wire.append_message(mut w, mut batch, m, false) != Error(TooLarge)
+        || list.len(batch) != 65541
+        || list.slice(batch, 0, 6) != b"prefix"
+        || list.slice(batch, 6, list.len(batch)) != b {
+        return Error("packet-relative offsets, limit or rollback")
     }
     list.push(mut b, 0u8)
     if wire.decode(b) != Error(TooLarge) || wire.encode(m, false) != Error(TooLarge) {
@@ -407,6 +420,32 @@ fn multiple_questions_and_suffix_chain() -> Result[(), String] {
     let expected = hex("000001000002000000000000016100000200010162c00c001c0001")
     if wire.encode(m, true) != Ok(clone(expected)) || wire.decode(expected) != Ok(clone(m)) {
         return Error("second question")
+    }
+    let mut reader = wire.reader()
+    let packet = wire.read(mut reader, expected) ?=> |_| "cannot borrow questions"
+    let mut qs = wire.questions(packet)
+    let Some(first) = wire.next_question(mut qs) else {
+        return Error("missing question")
+    }
+    if first.kind != 2 || !wire.matches(first.owner, domain("A")) {
+        return Error("first owner")
+    }
+    let Some(second) = wire.next_question(mut qs) else {
+        return Error("missing second question")
+    }
+    let mut copied: Bytes = b"!"
+    wire.copy_name(second.owner, mut copied)
+    if copied != b"!\x01b\x01a\x00"
+        || !wire.matches(second.owner, domain("B.A"))
+        || wire.matches(second.owner, domain("b"))
+        || wire.matches(second.owner, domain("b.a.c")) {
+        return Error("compressed name comparison or copy")
+    }
+    let mut w = wire.writer()
+    let mut batch: Bytes = b"!"
+    wire.append_reply(mut w, mut batch, packet, wire.RD, [], [], []) ?=> |_| "append reply"
+    if list.slice(batch, 1, list.len(batch)) != expected {
+        return Error("question pointers must be relative to the packet")
     }
     let mut text = string.new()
     for i in 0u64 .. 127 {

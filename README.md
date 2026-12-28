@@ -34,7 +34,7 @@ Use `std.dns.equal_names` for DNS comparison and `std.dns.normalize_name`
 for a lowercase map key. `std.dns.name` constructs a lowercase resolver
 name and rejects escapes.
 
-The codec uses one `std.dns.name_decoder()` per packet. Pointers may
+The reader tracks pointer targets separately for each packet. Pointers may
 target earlier label boundaries or a registered range of opaque RDATA.
 Each jump moves to an earlier segment, with a limit of 127 jumps per name.
 
@@ -64,6 +64,60 @@ Append `dns.wire.edns(1232, 0, 0x8000, [])` to the additional section
 for EDNS version zero with the DNSSEC OK bit. Only one root-owned OPT
 is allowed. Its class carries the UDP payload size, its TTL word carries
 extended RCODE, version and flags, and its fields retain option order.
+
+## Borrowing a packet
+
+Reuse a `dns.wire.reader()` across packets. `read` validates the entire packet,
+including the contents of typed records, before returning a view. The view
+borrows only the input bytes. Reading, walking the sections and comparing
+names need no allocation.
+
+```hirsel
+fn has_address(mut reader: dns.wire.Reader, packet: Bytes, name: std.dns.Name) -> Result[bool, dns.wire.Error] noalloc {
+    let p = dns.wire.read(mut reader, packet)?
+    let mut records = dns.wire.records(p)
+    while let Some(rr) = dns.wire.next_record(mut records) {
+        if rr.section == Answers && dns.wire.matches(rr.owner, name) {
+            if let Some(_) = dns.wire.address(rr.data) {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+```
+
+`header(p)` gives the ID, flags and counts. Iterate `questions(p)` with
+`next_question`. `records(p)` visits answers, authorities and additional
+records in order. `matches` follows pointers and ignores ASCII case.
+`copy_name(owner, mut bytes)` appends the expanded name with its original case.
+
+Use `raw` for the RDATA bytes, `address` and `address6` for IN addresses,
+`target` for the first embedded name and `mailbox` for the second SOA name.
+Walk TXT strings with `strings` and `next_string`, or OPT and service
+parameters with `fields` and `next_field`. These typed readers return
+`None` when the field is absent. `materialize` copies one owned `Rdata`.
+
+## Writing into a batch
+
+Create a `dns.wire.writer()` once. `append_message(mut w, mut out, m, compress)`
+appends one message. `append_reply(mut w, mut out, p, flags, answers, authorities,
+additional)` echoes a borrowed packet's ID and questions and compresses the
+supplied sections. All offsets are relative to the start of the new packet.
+An error restores the previous length and leaves existing bytes intact.
+
+For repeated single-question replies, `prepare(take name, take sections)`
+checks and compresses a list of answer sections for one name. Include an
+empty list if a reply can have no answers. Call
+`respond(mut reader, mut writer, packet, mut out, sets, choose)` with a
+function from `Request` to `Option[Response]`. The function receives the
+request flags, kind, class and case-insensitive `name_matches`. Return
+`Some(Response(flags, index))` with a zero-based section index or `None`
+to decline. The question retains its original spelling. If that spelling
+differs from the prepared name, the writer recomputes compression against
+the echoed question. A malformed packet, a question count other than one,
+a declined request, an invalid index or an oversized reply leaves the
+output unchanged and returns `false`.
 
 ## DNS over HTTPS
 

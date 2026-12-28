@@ -77,15 +77,12 @@ fn check_service(s: Service) -> Result[(), Error] {
             return Error(TooLarge)
         }
         total += n + 4
-        if (i > 0 && p.code <= previous) || p.code == 65535 {
+        if (i > 0 && p.code <= previous) || !parameter(p.code, p.value, alpn) {
             return Error(InvalidService)
         }
         previous = p.code
         match p.code {
             0 => {
-                if n == 0 || n % 2 != 0 {
-                    return Error(InvalidService)
-                }
                 let mut at = 0u64
                 let mut j = 1u64
                 while at < n {
@@ -101,177 +98,329 @@ fn check_service(s: Service) -> Result[(), Error] {
                 }
             },
             1 => {
-                if !valid_alpn(p.value) {
-                    return Error(InvalidService)
-                }
                 alpn = true
             },
-            2 if n != 0 || !alpn => return Error(InvalidService),
-            3 if n != 2 => return Error(InvalidService),
-            4 if n == 0 || n % 4 != 0 => return Error(InvalidService),
-            6 if n == 0 || n % 16 != 0 => return Error(InvalidService),
-            8 if n != 0 => return Error(InvalidService),
             _ => (),
         }
     }
     Ok(())
 }
 
-fn read_fields(m: Bytes, start: u64, end: u64) -> Result[List[Field], Error] {
-    if start == end {
-        return Ok([])
+fn parameter(code: u16, value: Bytes, alpn: bool) -> bool noalloc {
+    let n = list.len(value)
+    match code {
+        0 => n > 0 && n % 2 == 0,
+        1 => valid_alpn(value),
+        2 => n == 0 && alpn,
+        3 => n == 2,
+        4 => n != 0 && n % 4 == 0,
+        6 => n != 0 && n % 16 == 0,
+        8 => n == 0,
+        65535 => false,
+        _ => true,
     }
+}
+
+// Merge mandatory keys with successive parameters without materializing either list.
+fn check_fields(m: Bytes, start: u64, end: u64, service: bool) -> Result[(), Error] noalloc {
     let mut at = start
-    let mut fields: List[Field] = list.with_capacity(std.order.min(4, (end - start) >> 2))
+    let mut key = 0u64
+    let mut keys_end = 0u64
+    let mut previous = 0u16
+    let mut alpn = false
+    let mut valid = true
     while at < end {
         if end - at < 4 {
             return Error(RecordLength)
         }
         let head: u32 = list.word_be(m, at)
         let code: u16 = int.truncate(head >> 16)
-        let n: u64 = int.widen(head & 0xffff)
-        at += 4
-        if n > end - at {
+        let next = at + 4 + int.widen(head & 65535)
+        if next > end {
             return Error(RecordLength)
         }
-        list.push(mut fields, Field(code, value: clone(list.slice(m, at, at + n))))
-        at += n
+        if service && valid {
+            valid = (at == start || code > previous)
+                && parameter(code, list.slice(m, at + 4, next), alpn)
+            if code == 0 {
+                key = at + 4
+                keys_end = next
+            } else if key < keys_end && list.word_be::[u16](m, key) == code {
+                key += 2
+            }
+            if code == 1 {
+                alpn = true
+            }
+            previous = code
+        }
+        at = next
     }
-    Ok(take fields)
+    if !valid || key != keys_end {
+        return Error(InvalidService)
+    }
+    Ok(())
 }
 
-fn read_data(
+fn prefix(code: u16) -> u64 noalloc {
+    match code {
+        15 | 64 | 65 => 2,
+        33 => 6,
+        _ => 0,
+    }
+}
+
+fn check_data(
+    mut r: Reader,
     m: Bytes,
-    mut names: std.dns.NameDecoder,
     code: u16,
     class: u16,
     start: u64,
     end: u64,
-) -> Result[Rdata, Error] {
+) -> Result[(), Error] noalloc {
     let n = end - start
-    if class == 1 {
-        if code == 1 && n == 4 {
-            return Ok(A(list.word_be(m, start)))
-        }
-        if code == 28 && n == 16 {
-            return Ok(Aaaa(list.word_be(m, start), list.word_be(m, start + 8)))
-        }
-    }
     if !typed(code, class) || update_marker(code, class, n) {
-        std.dns.register_opaque(mut names, start, end)
-        return Ok(Opaque(kind: code, data: clone(list.slice(m, start, end))))
+        register(mut r, start, end)
+        return Ok(())
     }
     let mut at = start
     match code {
-        1 if n == 4 => Ok(A(list.word_be(m, start))),
-        28 if n == 16 => Ok(Aaaa(list.word_be(m, start), list.word_be(m, start + 8))),
-        2 | 5 | 12 | 15 | 33 => {
-            let prefix: u64 = match code {
-                15 => 2,
-                33 => 6,
-                _ => 0,
-            }
-            if n <= prefix {
+        1 if n == 4 => (),
+        28 if n == 16 => (),
+        2 | 5 | 12 | 15 | 33 | 64 | 65 => {
+            at += prefix(code)
+            if at >= end {
                 return Error(RecordLength)
             }
-            at += prefix
-            let target = std.dns.read_packet_name(mut names, m, mut at, end, true) ?=> BadName
+            let service = code == 64 || code == 65
+            scan_name(mut r, m, mut at, end, !service) ?=> BadName
+            if service {
+                return check_fields(m, at, end, true)
+            }
             if at != end {
                 return Error(RecordLength)
             }
-            Ok(
-                match code {
-                    2 => Ns(take target),
-                    5 => Cname(take target),
-                    12 => Ptr(take target),
-                    15 => Mx(preference: list.word_be(m, start), exchange: take target),
-                    _ => Srv(
-                        priority: list.word_be(m, start),
-                        weight: list.word_be(m, start + 2),
-                        port: list.word_be(m, start + 4),
-                        target: take target,
-                    ),
-                },
-            )
         },
         6 => {
-            let primary = std.dns.read_packet_name(mut names, m, mut at, end, true) ?=> BadName
-            let mailbox = std.dns.read_packet_name(mut names, m, mut at, end, true) ?=> BadName
+            scan_name(mut r, m, mut at, end, true) ?=> BadName
+            scan_name(mut r, m, mut at, end, true) ?=> BadName
             if end - at != 20 {
                 return Error(RecordLength)
             }
-            Ok(Soa(
-                primary: take primary,
-                mailbox: take mailbox,
-                serial: list.word_be(m, at),
-                refresh: list.word_be(m, at + 4),
-                retry: list.word_be(m, at + 8),
-                expire: list.word_be(m, at + 12),
-                minimum: list.word_be(m, at + 16),
-            ))
         },
         16 if n > 0 => {
-            let first: u64 = int.widen(m[at])
-            if 1 + first == n {
-                return Ok(Txt([clone(list.slice(m, at + 1, end))]))
-            }
-            let mut strings: List[Bytes] = list.with_capacity(4)
             while at < end {
-                let size: u64 = int.widen(m[at])
-                at += 1
-                if size > end - at {
-                    return Error(RecordLength)
-                }
-                list.push(mut strings, clone(list.slice(m, at, at + size)))
-                at += size
+                at += 1 + int.widen(m[at])
             }
-            Ok(Txt(take strings))
-        },
-        41 => Ok(Opt(read_fields(m, at, end)?)),
-        64 | 65 if n >= 3 => {
-            at += 2
-            let target = std.dns.read_packet_name(mut names, m, mut at, end, false) ?=> BadName
-            let service = Service(
-                priority: list.word_be(m, start),
-                target: take target,
-                params: read_fields(m, at, end)?,
-            )
-            check_service(service)?
-            if code == 64 {
-                Ok(Svcb(take service))
-            } else {
-                Ok(Https(take service))
+            if at != end {
+                return Error(RecordLength)
             }
         },
+        41 => return check_fields(m, start, end, false),
         257 if n >= 2 => {
-            let size: u64 = int.widen(m[start + 1])
-            at += 2
-            if size > end - at || !caa_tag(list.slice(m, at, at + size)) {
+            let stop = start + 2 + int.widen(m[start + 1])
+            if stop > end || !caa_tag(list.slice(m, start + 2, stop)) {
                 return Error(InvalidCaa)
             }
-            Ok(Caa(
-                flags: m[start],
-                tag: clone(list.slice(m, at, at + size)),
-                value: clone(list.slice(m, at + size, end)),
-            ))
         },
-        _ => Error(RecordLength),
+        _ => return Error(RecordLength),
+    }
+    Ok(())
+}
+
+pub opaque scoped type Fields {
+    data: View[Bytes],
+    at: u64,
+}
+
+pub scoped type FieldView {
+    code: u16,
+    value: View[Bytes],
+}
+
+pub fn next_field(mut f: Fields) -> Option[FieldView] in f noalloc {
+    if f.at == list.len(f.data) {
+        return None
+    }
+    let head: u32 = list.word_be(f.data, f.at)
+    let start = f.at + 4
+    f.at = start + int.widen(head & 65535)
+    Some(FieldView(code: int.truncate(head >> 16), value: list.slice(f.data, start, f.at)))
+}
+
+pub opaque scoped type Strings {
+    data: View[Bytes],
+    at: u64,
+}
+
+pub fn next_string(mut s: Strings) -> Option[View[Bytes]] in s noalloc {
+    if s.at == list.len(s.data) {
+        return None
+    }
+    let at = s.at
+    s.at = at + 1 + int.widen(s.data[at])
+    Some(list.slice(s.data, at + 1, s.at))
+}
+
+fn name_at(m: Bytes, start: u64) -> NameView in m noalloc {
+    NameView(input: view m, start, stop: name_stop(m, start))
+}
+
+pub fn address(d: DataView) -> Option[u32] noalloc {
+    if d.kind == 1 && d.class == 1 {
+        Some(list.word_be(d.input, d.start))
+    } else {
+        None
     }
 }
 
-fn append(mut out: Bytes, data: Bytes) -> Result[(), Error] {
+pub fn address6(d: DataView) -> Option[(u64, u64)] noalloc {
+    if d.kind == 28 && d.class == 1 {
+        Some((list.word_be(d.input, d.start), list.word_be(d.input, d.start + 8)))
+    } else {
+        None
+    }
+}
+
+pub fn target(d: DataView) -> Option[NameView] in d noalloc {
+    if d.start == d.end {
+        return None
+    }
+    match d.kind {
+        2 | 5 | 6 | 12 | 15 | 33 | 64 | 65 => Some(name_at(d.input, d.start + prefix(d.kind))),
+        _ => None,
+    }
+}
+
+pub fn mailbox(d: DataView) -> Option[NameView] in d noalloc {
+    if d.kind != 6 || d.start == d.end {
+        return None
+    }
+    Some(name_at(d.input, past(d.input, name_stop(d.input, d.start))))
+}
+
+pub fn strings(d: DataView) -> Option[Strings] in d noalloc {
+    if d.kind != 16 || d.start == d.end {
+        return None
+    }
+    Some(Strings(data: raw(d), at: 0))
+}
+
+pub fn fields(d: DataView) -> Option[Fields] in d noalloc {
+    if d.kind == 41 {
+        return Some(Fields(data: raw(d), at: 0))
+    }
+    if (d.kind == 64 || d.kind == 65) && d.start != d.end {
+        let start = name_stop(d.input, d.start + 2) + 1
+        return Some(Fields(data: list.slice(d.input, start, d.end), at: 0))
+    }
+    None
+}
+
+fn own_fields(d: DataView) -> List[Field] {
+    let Some(take cursor) = fields(d) else {
+        fail("expected fields")
+    }
+    let mut f = take cursor
+    let mut items: List[Field] = list.new()
+    while let Some(x) = next_field(mut f) {
+        list.push(mut items, Field(code: x.code, value: clone(x.value)))
+    }
+    take items
+}
+
+fn own_target(d: DataView) -> std.dns.Name {
+    let Some(n) = target(d) else {
+        fail("expected name")
+    }
+    own_name(n)
+}
+
+pub fn materialize(d: DataView) -> Rdata {
+    let m = d.input
+    let at = d.start
+    let end = d.end
+    if !typed(d.kind, d.class) || update_marker(d.kind, d.class, end - at) {
+        return Opaque(kind: d.kind, data: clone(raw(d)))
+    }
+    match d.kind {
+        1 => A(option.unwrap(address(d))),
+        28 => {
+            let (hi, lo) = option.unwrap(address6(d))
+            Aaaa(hi, lo)
+        },
+        2 => Ns(own_target(d)),
+        5 => Cname(own_target(d)),
+        12 => Ptr(own_target(d)),
+        15 => Mx(preference: list.word_be(m, at), exchange: own_target(d)),
+        33 => Srv(
+            priority: list.word_be(m, at),
+            weight: list.word_be(m, at + 2),
+            port: list.word_be(m, at + 4),
+            target: own_target(d),
+        ),
+        6 => {
+            let Some(b) = mailbox(d) else {
+                fail("expected mailbox")
+            }
+            Soa(
+                primary: own_target(d),
+                mailbox: own_name(b),
+                serial: list.word_be(m, end - 20),
+                refresh: list.word_be(m, end - 16),
+                retry: list.word_be(m, end - 12),
+                expire: list.word_be(m, end - 8),
+                minimum: list.word_be(m, end - 4),
+            )
+        },
+        16 => {
+            let Some(take cursor) = strings(d) else {
+                fail("expected strings")
+            }
+            let mut s = take cursor
+            let mut items: List[Bytes] = list.new()
+            while let Some(x) = next_string(mut s) {
+                list.push(mut items, clone(x))
+            }
+            Txt(take items)
+        },
+        41 => Opt(own_fields(d)),
+        64 | 65 => {
+            let service = Service(
+                priority: list.word_be(m, at),
+                target: own_target(d),
+                params: own_fields(d),
+            )
+            if d.kind == 64 {
+                Svcb(take service)
+            } else {
+                Https(take service)
+            }
+        },
+        257 => {
+            let stop = at + 2 + int.widen(m[at + 1])
+            Caa(
+                flags: m[at],
+                tag: clone(list.slice(m, at + 2, stop)),
+                value: clone(list.slice(m, stop, end)),
+            )
+        },
+        _ => fail("unknown typed record"),
+    }
+}
+
+fn append_bytes(base: u64, mut out: Bytes, data: Bytes) -> Result[(), Error] {
     if list.len(data) > std.dns.MAX_MESSAGE
-        || list.len(out) + list.len(data) > std.dns.MAX_MESSAGE {
+        || list.len(out) - base + list.len(data) > std.dns.MAX_MESSAGE {
         return Error(TooLarge)
     }
     list.append(mut out, data)
     Ok(())
 }
 
-fn write_fields(mut out: Bytes, fields: List[Field]) -> Result[(), Error] {
+fn write_fields(base: u64, mut out: Bytes, fields: List[Field]) -> Result[(), Error] {
     for f in fields {
         let n = list.len(f.value)
-        if n > std.dns.MAX_MESSAGE || list.len(out) + 4 + n > std.dns.MAX_MESSAGE {
+        if n > std.dns.MAX_MESSAGE || list.len(out) - base + 4 + n > std.dns.MAX_MESSAGE {
             return Error(TooLarge)
         }
         list.put_word_be(mut out, pack_u16_pair(f.code, int.truncate(n)))
@@ -280,30 +429,24 @@ fn write_fields(mut out: Bytes, fields: List[Field]) -> Result[(), Error] {
     Ok(())
 }
 
-fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
+fn write_data(mut w: Writer, mut out: Bytes, data: Rdata, class: u16) -> Result[(), Error] {
     match data {
         A(v) => {
-            if class != 1 {
-                return Error(TypedRecord)
-            }
-            list.put_word_be(mut w.out, v)
+            list.put_word_be(mut out, v)
         },
         Aaaa(hi, lo) => {
-            if class != 1 {
-                return Error(TypedRecord)
-            }
-            list.put_word_be(mut w.out, hi)
-            list.put_word_be(mut w.out, lo)
+            list.put_word_be(mut out, hi)
+            list.put_word_be(mut out, lo)
         },
-        Ns(target) | Cname(target) | Ptr(target) => write_name(mut w, target)?,
+        Ns(target) | Cname(target) | Ptr(target) => write_name(mut w, mut out, target)?,
         Mx(preference: p, exchange: target) => {
-            list.put_word_be(mut w.out, p)
-            write_name(mut w, target)?
+            list.put_word_be(mut out, p)
+            write_name(mut w, mut out, target)?
         },
         Srv(priority: p, weight: weight, port: port, target: target) => {
-            list.put_word_be(mut w.out, pack_u16_pair(p, weight))
-            list.put_word_be(mut w.out, port)
-            list.append(mut w.out, std.dns.checked_wire(target) ?=> BadName)
+            list.put_word_be(mut out, pack_u16_pair(p, weight))
+            list.put_word_be(mut out, port)
+            list.append(mut out, std.dns.checked_wire(target) ?=> BadName)
         },
         Soa(
             primary: server,
@@ -314,15 +457,15 @@ fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
             expire: expire,
             minimum: minimum,
         ) => {
-            write_name(mut w, server)?
-            write_name(mut w, mailbox)?
+            write_name(mut w, mut out, server)?
+            write_name(mut w, mut out, mailbox)?
             let s64: u64 = int.widen(serial)
             let r64: u64 = int.widen(refresh)
             let rt64: u64 = int.widen(retry)
             let e64: u64 = int.widen(expire)
-            list.put_word_be(mut w.out, (s64 << 32) | r64)
-            list.put_word_be(mut w.out, (rt64 << 32) | e64)
-            list.put_word_be(mut w.out, minimum)
+            list.put_word_be(mut out, (s64 << 32) | r64)
+            list.put_word_be(mut out, (rt64 << 32) | e64)
+            list.put_word_be(mut out, minimum)
         },
         Txt(strings) => {
             if list.len(strings) == 0 {
@@ -332,31 +475,31 @@ fn write_data(mut w: Writer, data: Rdata, class: u16) -> Result[(), Error] {
                 if list.len(s) > 255 {
                     return Error(RecordLength)
                 }
-                list.push(mut w.out, int.truncate(list.len(s)))
-                append(mut w.out, s)?
+                list.push(mut out, int.truncate(list.len(s)))
+                append_bytes(w.base, mut out, s)?
             }
         },
         Caa(flags: flags, tag: tag, value: value) => {
             if !caa_tag(tag) {
                 return Error(InvalidCaa)
             }
-            list.push(mut w.out, flags)
-            list.push(mut w.out, int.truncate(list.len(tag)))
-            list.append(mut w.out, tag)
-            append(mut w.out, value)?
+            list.push(mut out, flags)
+            list.push(mut out, int.truncate(list.len(tag)))
+            list.append(mut out, tag)
+            append_bytes(w.base, mut out, value)?
         },
         Svcb(s) | Https(s) => {
             check_service(s)?
-            list.put_word_be(mut w.out, s.priority)
-            list.append(mut w.out, std.dns.checked_wire(s.target) ?=> BadName)
-            write_fields(mut w.out, s.params)?
+            list.put_word_be(mut out, s.priority)
+            list.append(mut out, std.dns.checked_wire(s.target) ?=> BadName)
+            write_fields(w.base, mut out, s.params)?
         },
-        Opt(fields) => write_fields(mut w.out, fields)?,
+        Opt(fields) => write_fields(w.base, mut out, fields)?,
         Opaque(kind: code, data: raw) => {
             if typed(code, class) && !update_marker(code, class, list.len(raw)) {
                 return Error(TypedRecord)
             }
-            return append(mut w.out, raw)
+            return append_bytes(w.base, mut out, raw)
         },
     }
     Ok(())
