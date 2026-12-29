@@ -192,17 +192,20 @@ fn check_data(
                 return Error(RecordLength)
             }
             let service = code == 64 || code == 65
-            scan_name(mut r, m, mut at, end, !service) ?=> BadName
+            let name = scan_name(mut r, m, mut at, end, !service) ?=> BadName
+            r.row.first = name
             if service {
-                return check_fields(m, at, end, true)
-            }
-            if at != end {
+                check_fields(m, at, end, true)?
+                r.row.rest = at
+            } else if at != end {
                 return Error(RecordLength)
             }
         },
         6 => {
-            scan_name(mut r, m, mut at, end, true) ?=> BadName
-            scan_name(mut r, m, mut at, end, true) ?=> BadName
+            let name = scan_name(mut r, m, mut at, end, true) ?=> BadName
+            r.row.first = name
+            let name = scan_name(mut r, m, mut at, end, true) ?=> BadName
+            r.row.second = name
             if end - at != 20 {
                 return Error(RecordLength)
             }
@@ -215,7 +218,9 @@ fn check_data(
                 return Error(RecordLength)
             }
         },
-        41 => return check_fields(m, start, end, false),
+        41 => {
+            check_fields(m, start, end, false)?
+        },
         257 if n >= 2 => {
             let stop = start + 2 + int.widen(m[start + 1])
             if stop > end || !caa_tag(list.slice(m, start + 2, stop)) {
@@ -316,11 +321,8 @@ pub fn fields(d: DataView) -> Option[Fields] in d noalloc {
     None
 }
 
-fn own_fields(d: DataView) -> List[Field] {
-    let Some(take cursor) = fields(d) else {
-        fail("expected fields")
-    }
-    let mut f = take cursor
+fn own_fields(data: Bytes) -> List[Field] {
+    let mut f = Fields(data: view data, at: 0)
     let mut items: List[Field] = list.new()
     while let Some(x) = next_field(mut f) {
         list.push(mut items, Field(code: x.code, value: clone(x.value)))
@@ -328,69 +330,71 @@ fn own_fields(d: DataView) -> List[Field] {
     take items
 }
 
-fn own_target(d: DataView) -> std.dns.Name {
-    let Some(n) = target(d) else {
-        fail("expected name")
+pub fn materialize(d: DataView) -> Rdata {
+    let mut names = Row(owner: 0, start: d.start, first: 0, second: 0, rest: d.start)
+    if d.start != d.end && typed(d.kind, d.class) {
+        if let Some(n) = target(d) {
+            names.first = measure(n)
+            names.rest = n.stop + 1
+        }
+        if let Some(n) = mailbox(d) {
+            names.second = measure(n)
+        }
     }
-    own_name(n)
+    own_data([], 0, d.input, d.kind, d.class, names, d.end)
 }
 
-pub fn materialize(d: DataView) -> Rdata {
-    let m = d.input
-    let at = d.start
-    let end = d.end
-    if !typed(d.kind, d.class) || update_marker(d.kind, d.class, end - at) {
-        return Opaque(kind: d.kind, data: clone(raw(d)))
+fn own_data(
+    table: List[u64],
+    seen: u64,
+    m: Bytes,
+    code: u16,
+    class: u16,
+    names: Row,
+    end: u64,
+) -> Rdata {
+    let at = names.start
+    if !typed(code, class) || update_marker(code, class, end - at) {
+        return Opaque(kind: code, data: clone(list.slice(m, at, end)))
     }
-    match d.kind {
-        1 => A(option.unwrap(address(d))),
-        28 => {
-            let (hi, lo) = option.unwrap(address6(d))
-            Aaaa(hi, lo)
-        },
-        2 => Ns(own_target(d)),
-        5 => Cname(own_target(d)),
-        12 => Ptr(own_target(d)),
-        15 => Mx(preference: list.word_be(m, at), exchange: own_target(d)),
+    match code {
+        1 => A(list.word_be(m, at)),
+        28 => Aaaa(list.word_be(m, at), list.word_be(m, at + 8)),
+        2 => Ns(own_entry(table, seen, m, names.first)),
+        5 => Cname(own_entry(table, seen, m, names.first)),
+        12 => Ptr(own_entry(table, seen, m, names.first)),
+        15 => Mx(preference: list.word_be(m, at), exchange: own_entry(table, seen, m, names.first)),
         33 => Srv(
             priority: list.word_be(m, at),
             weight: list.word_be(m, at + 2),
             port: list.word_be(m, at + 4),
-            target: own_target(d),
+            target: own_entry(table, seen, m, names.first),
         ),
-        6 => {
-            let Some(b) = mailbox(d) else {
-                fail("expected mailbox")
-            }
-            Soa(
-                primary: own_target(d),
-                mailbox: own_name(b),
-                serial: list.word_be(m, end - 20),
-                refresh: list.word_be(m, end - 16),
-                retry: list.word_be(m, end - 12),
-                expire: list.word_be(m, end - 8),
-                minimum: list.word_be(m, end - 4),
-            )
-        },
+        6 => Soa(
+            primary: own_entry(table, seen, m, names.first),
+            mailbox: own_entry(table, seen, m, names.second),
+            serial: list.word_be(m, end - 20),
+            refresh: list.word_be(m, end - 16),
+            retry: list.word_be(m, end - 12),
+            expire: list.word_be(m, end - 8),
+            minimum: list.word_be(m, end - 4),
+        ),
         16 => {
-            let Some(take cursor) = strings(d) else {
-                fail("expected strings")
-            }
-            let mut s = take cursor
+            let mut s = Strings(data: list.slice(m, at, end), at: 0)
             let mut items: List[Bytes] = list.new()
             while let Some(x) = next_string(mut s) {
                 list.push(mut items, clone(x))
             }
             Txt(take items)
         },
-        41 => Opt(own_fields(d)),
+        41 => Opt(own_fields(list.slice(m, at, end))),
         64 | 65 => {
             let service = Service(
                 priority: list.word_be(m, at),
-                target: own_target(d),
-                params: own_fields(d),
+                target: own_entry(table, seen, m, names.first),
+                params: own_fields(list.slice(m, names.rest, end)),
             )
-            if d.kind == 64 {
+            if code == 64 {
                 Svcb(take service)
             } else {
                 Https(take service)

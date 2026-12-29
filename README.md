@@ -67,10 +67,10 @@ extended RCODE, version and flags, and its fields retain option order.
 
 ## Borrowing a packet
 
-Reuse a `dns.wire.reader()` across packets. `read` validates the entire packet,
-including the contents of typed records, before returning a view. The view
-borrows only the input bytes. Reading, walking the sections and comparing
-names need no allocation.
+`dns.wire.reader()` allocates its table once, so reuse the reader across
+packets. `read` validates the entire packet, including the contents of typed
+records, before returning a view. The view borrows only the input bytes.
+Reading, walking the sections and comparing names need no allocation.
 
 ```hirsel
 fn has_address(mut reader: dns.wire.Reader, packet: Bytes, name: std.dns.Name) -> Result[bool, dns.wire.Error] noalloc {

@@ -1,26 +1,91 @@
 /// Packet-local pointer targets. Reuse across reads. Returned views borrow only the input.
 pub opaque type Reader {
-    labels: Inline[u64, 256],
+    table: List[u64],
     words: u64,
+    seen: u64,
     previous: u64,
+    root: u64,
     literal: bool,
     first_end: u64,
     records_at: u64,
-    regions: Inline[u64, 256],
     live: Inline[u64, 4],
+    row: Row,
 }
 
-pub fn reader() -> Reader noalloc {
+// What decoding needs of the last checked record. The names of its RDATA and the start of
+// its service parameters are set only for the kinds that have them.
+type Row: plain {
+    owner: u64,
+    start: u64,
+    first: u64,
+    second: u64,
+    rest: u64,
+}
+
+// The table holds NAMES entries of checked names, then a pair of words for each
+// 64 bytes a pointer can reach: the labels that start there and the opaque RDATA.
+const NAMES: u64 = 32
+
+fn reader_of(take table: List[u64]) -> Reader noalloc {
     Reader(
-        labels: [0; 256],
+        table: take table,
         words: 0,
+        seen: 0,
         previous: 0,
+        root: 0,
         literal: false,
         first_end: 0,
         records_at: 0,
-        regions: [0; 256],
         live: [0; 4],
+        row: Row(owner: 0, start: 0, first: 0, second: 0, rest: 0),
     )
+}
+
+fn table_for(n: u64) -> List[u64] {
+    std.list.filled(NAMES + 2 * ((std.order.min(n, 16384) + 63) >> 6), 0u64)
+}
+
+pub fn reader() -> Reader {
+    reader_of(table_for(16384))
+}
+
+// A checked name in one word: where it starts, its first labels, its expanded size and jumps.
+fn entry(at: u64, lo: u64, stop: u64, size: u64, jumps: u64) -> u64 noalloc {
+    (at << 48) | (lo << 32) | (stop << 16) | (size << 8) | jumps
+}
+
+fn first_of(e: u64) -> u64 noalloc {
+    (e >> 32) & 65535
+}
+
+fn stop_of(e: u64) -> u64 noalloc {
+    (e >> 16) & 65535
+}
+
+fn size_of(e: u64) -> u64 noalloc {
+    (e >> 8) & 255
+}
+
+fn jumps_of(e: u64) -> u64 noalloc {
+    e & 255
+}
+
+fn known_name(table: List[u64], seen: u64, at: u64) -> u64 noalloc {
+    if ((seen >> (at & 31)) & 1) != 0 {
+        let e = table[at & 31]
+        if e >> 48 == at {
+            return e
+        }
+    }
+    0
+}
+
+fn keep_name(mut r: Reader, e: u64) noalloc {
+    let at = e >> 48
+    if at < 16384 {
+        r.table[at & 31] = e
+        r.seen |= 1u64 << (at & 31)
+    }
 }
 
 pub type Header: plain {
@@ -72,27 +137,29 @@ pub scoped type RecordView {
 
 fn reach(mut r: Reader, i: u64) noalloc {
     while r.words <= i {
-        r.labels[r.words] = 0
-        r.regions[r.words] = 0
+        r.table[NAMES + 2 * r.words] = 0
+        r.table[NAMES + 2 * r.words + 1] = 0
         r.words += 1
     }
 }
 
 fn mark(mut r: Reader, at: u64) noalloc {
-    let i = at >> 6
-    if r.words <= i {
-        reach(mut r, i)
+    if at < 16384 {
+        let i = at >> 6
+        if r.words <= i {
+            reach(mut r, i)
+        }
+        r.table[NAMES + 2 * i] |= 1u64 << (at & 63)
     }
-    r.labels[i] |= 1u64 << (at & 63)
 }
 
 // Marks where opaque RDATA starts. Its length is the word before it. A bit of
-// live is set for each word of regions that has one.
+// live is set for each pair of words that has one.
 fn register(mut r: Reader, start: u64, end: u64) noalloc {
     if start < 16384 && start < end {
         let i = start >> 6
         reach(mut r, i)
-        r.regions[i] |= 1u64 << (start & 63)
+        r.table[NAMES + 2 * i + 1] |= 1u64 << (start & 63)
         r.live[i >> 6] |= 1u64 << (i & 63)
     }
 }
@@ -105,10 +172,10 @@ fn bound(r: Reader, m: Bytes, target: u64, start: u64) -> u64 noalloc {
     let mut i = target >> 6
     let mut starts = 0u64
     if i < r.words {
-        if (r.labels[i] & (1u64 << (target & 63))) != 0 {
+        if ((r.table[NAMES + 2 * i] >> (target & 63)) & 1) != 0 {
             return start
         }
-        starts = r.regions[i] & (0xffffffffffffffffu64 >> (63 - (target & 63)))
+        starts = r.table[NAMES + 2 * i + 1] & (0xffffffffffffffffu64 >> (63 - (target & 63)))
     }
     if starts == 0 {
         let mut group = i >> 6
@@ -121,7 +188,7 @@ fn bound(r: Reader, m: Bytes, target: u64, start: u64) -> u64 noalloc {
             words = r.live[group]
         }
         i = group * 64 + top_bit(words)
-        starts = r.regions[i]
+        starts = r.table[NAMES + 2 * i + 1]
     }
     let data = i * 64 + top_bit(starts)
     let end = data + int.widen(list.word_be::[u16](m, data - 2))
@@ -132,15 +199,114 @@ fn bound(r: Reader, m: Bytes, target: u64, start: u64) -> u64 noalloc {
     }
 }
 
-fn mark_previous(mut r: Reader, m: Bytes) noalloc {
-    let mut pos = r.previous
-    while pos < 16384 {
-        mark(mut r, pos)
-        let size: u64 = int.widen(m[pos])
-        if size == 0 || size >= 192 {
+// Most packets name one thing, so its labels become targets when the next name needs them.
+fn settle(mut r: Reader, m: Bytes) noalloc {
+    let e = r.previous
+    if e != 0 {
+        let start = e >> 48
+        mark(mut r, start)
+        if first_of(e) == start {
+            let mut pos = start
+            while pos != stop_of(e) {
+                pos += 1 + int.widen(m[pos])
+                mark(mut r, pos)
+            }
+        }
+        keep_name(mut r, e)
+        r.previous = 0
+    }
+    if r.root != 0 {
+        mark(mut r, r.root)
+        r.root = 0
+    }
+}
+
+// Follow a pointer that leaves a name after prefix bytes of labels, and keep what it reaches.
+fn follow(
+    mut r: Reader,
+    m: Bytes,
+    target: u64,
+    from: u64,
+    prefix: u64,
+) -> Result[u64, std.dns.NameError] noalloc {
+    let mut start = from
+    let mut next = target
+    let mut size = prefix
+    let mut jumps = 0u64
+    let mut lo = 0u64
+    let mut stop = 0u64
+    loop {
+        let e = known_name(r.table, r.seen, next)
+        if e != 0 && size + size_of(e) <= 255 && jumps + jumps_of(e) < std.dns.MAX_POINTERS {
+            if stop == 0 {
+                lo = first_of(e)
+                stop = stop_of(e)
+            }
+            size += size_of(e)
+            jumps += jumps_of(e)
             break
         }
+        let limit = bound(r, m, next, start)
+        if limit == 0 {
+            return Error(Pointer)
+        }
+        if jumps == std.dns.MAX_POINTERS {
+            return Error(PointerLimit)
+        }
+        start = next
+        let mut pos = start
+        let pointed = labels_end(m, mut pos, limit, size)?
+        size += pos - start
+        if stop == 0 && (pos != start || !pointed) {
+            lo = start
+            stop = pos
+        }
+        if !pointed {
+            size += 1
+            break
+        }
+        if pos + 2 > limit {
+            return Error(Short)
+        }
+        next = pointer(m, pos)
+        if next >= start {
+            return Error(Pointer)
+        }
+        jumps += 1
+    }
+    let e = entry(target, lo, stop, size - prefix, jumps)
+    keep_name(mut r, e)
+    Ok(e)
+}
+
+// Check labels up to a root or a pointer. True for a pointer.
+fn labels_end(
+    m: Bytes,
+    mut at: u64,
+    limit: u64,
+    prefix: u64,
+) -> Result[bool, std.dns.NameError] noalloc {
+    let start = at
+    let mut pos = at
+    loop {
+        if pos >= limit {
+            return Error(Short)
+        }
+        let size: u64 = int.widen(m[pos])
+        if size == 0 || size >= 192 {
+            at = pos
+            return Ok(size != 0)
+        }
+        if size > 63 {
+            return Error(Label)
+        }
         pos += size + 1
+        if pos > limit {
+            return Error(Short)
+        }
+        if prefix + (pos - start) >= 255 {
+            return Error(NameLength)
+        }
     }
 }
 
@@ -150,63 +316,43 @@ fn scan_name(
     mut at: u64,
     end: u64,
     compress: bool,
-) -> Result[(), std.dns.NameError] noalloc {
-    if r.previous != 0 {
-        mark_previous(mut r, m)
-    }
-    r.previous = at
-    let mut start = at
-    let mut limit = end
-    let mut prefix = 0u64
-    let mut jumps = 0u64
-    loop {
-        let mut pos = start
-        loop {
-            if pos >= limit {
-                return Error(Short)
-            }
-            let size: u64 = int.widen(m[pos])
-            if size == 0 {
-                if jumps == 0 {
-                    at = pos + 1
-                }
-                return Ok(())
-            }
-            if size >= 192 {
-                if pos + 2 > limit {
-                    return Error(Short)
-                }
-                let target = ((size & 63) << 8) | int.widen(m[pos + 1])
-                if !compress || target >= start {
-                    return Error(Pointer)
-                }
-                limit = bound(r, m, target, start)
-                if limit == 0 {
-                    return Error(Pointer)
-                }
-                if jumps == std.dns.MAX_POINTERS {
-                    return Error(PointerLimit)
-                }
-                if jumps == 0 {
-                    at = pos + 2
-                }
-                prefix += pos - start
-                start = target
-                jumps += 1
-                break
-            }
-            if size > 63 {
-                return Error(Label)
-            }
-            pos += size + 1
-            if pos > limit {
-                return Error(Short)
-            }
-            if prefix + (pos - start) >= 255 {
-                return Error(NameLength)
-            }
+) -> Result[u64, std.dns.NameError] noalloc {
+    let start = at
+    if start < end && m[start] == 0 {
+        if r.root != 0 {
+            mark(mut r, r.root)
         }
+        r.root = start
+        at = start + 1
+        return Ok(entry(start, start, start, 1, 0))
     }
+    settle(mut r, m)
+    let mut pos = start
+    if !labels_end(m, mut pos, end, 0)? {
+        at = pos + 1
+        r.previous = entry(start, start, pos, at - start, 0)
+        return Ok(r.previous)
+    }
+    if pos + 2 > end {
+        return Error(Short)
+    }
+    at = pos + 2
+    let prefix = pos - start
+    let target = pointer(m, pos)
+    if !compress || target >= start {
+        return Error(Pointer)
+    }
+    let mut rest = known_name(r.table, r.seen, target)
+    if rest == 0 || prefix + size_of(rest) > 255 || jumps_of(rest) == std.dns.MAX_POINTERS {
+        rest = follow(mut r, m, target, start, prefix)?
+    }
+    // A bare pointer has the labels, the size and one jump more than its target.
+    r.previous = if prefix == 0 {
+        (start << 48) | ((rest & 0xffffffffffff) + 1)
+    } else {
+        entry(start, start, pos, prefix + size_of(rest), jumps_of(rest) + 1)
+    }
+    Ok(r.previous)
 }
 
 fn name_stop(m: Bytes, start: u64) -> u64 noalloc {
@@ -260,21 +406,29 @@ pub fn matches(n: NameView, known: std.dns.Name) -> bool noalloc {
     }
 }
 
-pub fn copy_name(n: NameView, mut out: Bytes) {
-    let mut lo = n.start
-    let mut hi = n.stop
-    loop {
-        if n.input[hi] == 0 {
-            list.append(mut out, list.slice(n.input, lo, hi + 1))
-            return
+fn expand(table: List[u64], seen: u64, m: Bytes, from: u64, stop: u64, mut out: Bytes) {
+    let mut lo = from
+    let mut hi = stop
+    while m[hi] != 0 {
+        list.append(mut out, list.slice(m, lo, hi))
+        lo = pointer(m, hi)
+        let e = known_name(table, seen, lo)
+        if e != 0 {
+            lo = first_of(e)
+            hi = stop_of(e)
+        } else {
+            hi = name_stop(m, lo)
         }
-        list.append(mut out, list.slice(n.input, lo, hi))
-        lo = pointer(n.input, hi)
-        hi = name_stop(n.input, lo)
     }
+    list.append(mut out, list.slice(m, lo, hi + 1))
 }
 
-fn own_name(n: NameView) -> std.dns.Name {
+pub fn copy_name(n: NameView, mut out: Bytes) {
+    expand([], 0, n.input, n.start, n.stop, mut out)
+}
+
+// The entry of a name in a packet that was read before.
+fn measure(n: NameView) -> u64 noalloc {
     let mut size = n.stop + 1 - n.start
     let mut hi = n.stop
     while n.input[hi] != 0 {
@@ -282,12 +436,26 @@ fn own_name(n: NameView) -> std.dns.Name {
         hi = name_stop(n.input, lo)
         size += hi - lo
     }
-    let mut out: Bytes = list.with_capacity(size)
-    copy_name(n, mut out)
+    entry(n.start, n.start, n.stop, size, 0)
+}
+
+fn own_entry(table: List[u64], seen: u64, m: Bytes, e: u64) -> std.dns.Name {
+    let lo = first_of(e)
+    let hi = stop_of(e)
+    if m[hi] == 0 {
+        return std.dns.Name(wire: clone(list.slice(m, lo, hi + 1)))
+    }
+    let mut out: Bytes = list.with_capacity(size_of(e))
+    expand(table, seen, m, lo, hi, mut out)
     std.dns.Name(wire: take out)
 }
 
-fn scan(mut r: Reader, packet: Bytes, known: Bytes) -> Result[(), Error] noalloc {
+fn own_name(n: NameView) -> std.dns.Name {
+    own_entry([], 0, n.input, measure(n))
+}
+
+// Check the size and the counts and return the counts.
+fn counts_of(packet: Bytes) -> Result[u64, Error] noalloc {
     let n = list.len(packet)
     if n > std.dns.MAX_MESSAGE {
         return Error(TooLarge)
@@ -296,73 +464,110 @@ fn scan(mut r: Reader, packet: Bytes, known: Bytes) -> Result[(), Error] noalloc
         return Error(Short)
     }
     let counts: u64 = list.word_be(packet, 4)
-    let q = counts >> 48
-    let a = (counts >> 32) & 65535
-    let ns = (counts >> 16) & 65535
-    let ar = counts & 65535
-    let total = a + ns + ar
-    if 5 * q + 11 * total > n - 12 {
+    let total = ((counts >> 32) & 65535) + ((counts >> 16) & 65535) + (counts & 65535)
+    if 5 * (counts >> 48) + 11 * total > n - 12 {
         return Error(Counts)
     }
-    r.literal = false
+    Ok(counts)
+}
+
+fn forget(mut r: Reader) noalloc {
     r.previous = 0
+    r.root = 0
+    r.seen = 0
     r.words = 0
     r.live = [0; 4]
-    let mut at = 12u64
-    let mut first_end = 0u64
-    if q != 0 {
-        let size = list.len(known)
-        if size != 0 && size <= n - 12 && list.slice(packet, 12, 12 + size) == known {
-            r.previous = 12
-            at += size
-            r.literal = true
-        } else {
-            scan_name(mut r, packet, mut at, n, true) ?=> BadName
+}
+
+fn scan_question(mut r: Reader, packet: Bytes, mut at: u64) -> Result[u64, Error] noalloc {
+    let n = list.len(packet)
+    let name = scan_name(mut r, packet, mut at, n, true) ?=> BadName
+    if n - at < 4 {
+        return Error(Short)
+    }
+    at += 4
+    Ok(name)
+}
+
+fn scan_record(
+    mut r: Reader,
+    packet: Bytes,
+    mut at: u64,
+    mut opt: bool,
+    additional: bool,
+) -> Result[(), Error] noalloc {
+    let n = list.len(packet)
+    let from = at
+    let name = scan_name(mut r, packet, mut at, n, true) ?=> BadName
+    r.row.owner = name
+    if n - at < 10 {
+        return Error(Short)
+    }
+    let head: u64 = list.word_be(packet, at)
+    let code: u16 = int.truncate(head >> 48)
+    let class: u16 = int.truncate(head >> 32)
+    if code == 41 {
+        if opt || !additional || packet[from] != 0 || (head & 0x00ff0000) != 0 {
+            return Error(InvalidOpt)
         }
+        opt = true
+    }
+    let start = at + 10
+    let end = start + int.widen(list.word_be::[u16](packet, at + 8))
+    if end > n {
+        return Error(RecordLength)
+    }
+    r.row.start = start
+    at = end
+    check_data(mut r, packet, code, class, start, end)
+}
+
+fn scan(mut r: Reader, packet: Bytes, known: Bytes) -> Result[(), Error] noalloc {
+    let n = list.len(packet)
+    let size = list.len(known)
+    // The usual query holds the known question alone and needs none of the state below.
+    if size != 0
+        && n == size + 16
+        && list.word_be::[u64](packet, 4) == 1u64 << 48
+        && list.slice(packet, 12, 12 + size) == known {
+        r.literal = true
+        r.first_end = 12 + size
+        r.records_at = n
+        return Ok(())
+    }
+    let counts = counts_of(packet)?
+    let q = counts >> 48
+    let ar = counts & 65535
+    let total = ((counts >> 32) & 65535) + ((counts >> 16) & 65535) + ar
+    let mut at = 12u64
+    r.first_end = 0
+    r.literal = q != 0 && size != 0 && size <= n - 12 && list.slice(packet, 12, 12 + size) == known
+    if r.literal {
+        at += size
         if n - at < 4 {
             return Error(Short)
         }
-        first_end = at
+        r.first_end = at
         at += 4
-        for i in 1u64 .. q {
-            scan_name(mut r, packet, mut at, n, true) ?=> BadName
-            if n - at < 4 {
-                return Error(Short)
-            }
-            at += 4
-        }
     }
-    let records_at = at
+    forget(mut r)
+    if r.literal {
+        r.previous = entry(12, 12, 11 + size, size, 0)
+    } else if q != 0 {
+        let _ = scan_question(mut r, packet, mut at)?
+        r.first_end = at - 4
+    }
+    for _ in 1u64 .. q {
+        let _ = scan_question(mut r, packet, mut at)?
+    }
+    r.records_at = at
     let mut opt = false
     for i in 0u64 .. total {
-        let start = at
-        scan_name(mut r, packet, mut at, n, true) ?=> BadName
-        if n - at < 10 {
-            return Error(Short)
-        }
-        let head: u64 = list.word_be(packet, at)
-        let code: u16 = int.truncate(head >> 48)
-        let class: u16 = int.truncate(head >> 32)
-        if code == 41 {
-            if opt || i < a + ns || packet[start] != 0 || (head & 0x00ff0000) != 0 {
-                return Error(InvalidOpt)
-            }
-            opt = true
-        }
-        let length: u64 = int.widen(list.word_be::[u16](packet, at + 8))
-        at += 10
-        let end = at + length
-        if end > n {
-            return Error(RecordLength)
-        }
-        check_data(mut r, packet, code, class, at, end)?
-        at = end
+        scan_record(mut r, packet, mut at, mut opt, i >= total - ar)?
     }
     if at != n {
         return Error(Trailing)
     }
-    r.first_end = first_end
-    r.records_at = records_at
     Ok(())
 }
 
@@ -470,35 +675,89 @@ pub fn raw(d: DataView) -> View[Bytes] in d noalloc {
     list.slice(d.input, d.start, d.end)
 }
 
-pub fn decode(packet: Bytes) -> Result[Message, Error] {
-    let mut r = reader()
-    let p = read(mut r, packet)?
-    let h = p.head
-    let mut m = Message(
-        id: h.id,
-        flags: h.flags,
-        questions: list.with_capacity(int.widen(h.questions)),
-        answers: list.with_capacity(int.widen(h.answers)),
-        authorities: list.with_capacity(int.widen(h.authorities)),
-        additional: list.with_capacity(int.widen(h.additional)),
-    )
-    let mut qs = questions(p)
-    while let Some(q) = next_question(mut qs) {
-        list.push(mut m.questions, Question(owner: own_name(q.owner), kind: q.kind, class: q.class))
-    }
-    let mut rs = records(p)
-    while let Some(item) = next_record(mut rs) {
-        let rec = Record(
-            owner: own_name(item.owner),
-            class: item.class,
-            ttl: item.ttl,
-            data: materialize(item.data),
-        )
-        match item.section {
-            Answers => list.push(mut m.answers, take rec),
-            Authorities => list.push(mut m.authorities, take rec),
-            Additional => list.push(mut m.additional, take rec),
+// Reserves nothing before the first record passes, so most refusals cost no more than a read.
+fn own_records(
+    mut r: Reader,
+    packet: Bytes,
+    mut at: u64,
+    mut opt: bool,
+    count: u64,
+    additional: bool,
+) -> Result[List[Record], Error] {
+    let mut records: List[Record] = list.new()
+    for i in 0u64 .. count {
+        scan_record(mut r, packet, mut at, mut opt, additional)?
+        if i == 0 {
+            list.reserve(mut records, count)
         }
+        let head: u64 = list.word_be(packet, r.row.start - 10)
+        let class: u16 = int.truncate(head >> 32)
+        list.push(
+            mut records,
+            Record(
+                owner: own_entry(r.table, r.seen, packet, r.row.owner),
+                class,
+                ttl: int.truncate(head),
+                data: own_data(r.table, r.seen, packet, int.truncate(head >> 48), class, r.row, at),
+            ),
+        )
     }
-    Ok(take m)
+    Ok(take records)
+}
+
+fn own_question(r: Reader, packet: Bytes, name: u64, end: u64) -> Question {
+    let meta: u32 = list.word_be(packet, end - 4)
+    Question(
+        owner: own_entry(r.table, r.seen, packet, name),
+        kind: int.truncate(meta >> 16),
+        class: int.truncate(meta),
+    )
+}
+
+fn opt_at(packet: Bytes, at: u64) -> bool noalloc {
+    list.len(packet) - at >= 3 && packet[at] == 0 && list.word_be::[u16](packet, at + 1) == 41
+}
+
+pub fn decode(packet: Bytes) -> Result[Message, Error] {
+    let mut r = reader_of([])
+    let counts = counts_of(packet)?
+    let q = counts >> 48
+    let total = ((counts >> 32) & 65535) + ((counts >> 16) & 65535) + (counts & 65535)
+    let mut at = 12u64
+    let mut questions: List[Question] = list.new()
+    let mut last = 0u64
+    let mut last_end = 0u64
+    for i in 0u64 .. q {
+        if i > 0 {
+            if i == 1 {
+                r.table = table_for(list.len(packet))
+                list.reserve(mut questions, q)
+            }
+            list.push(mut questions, own_question(r, packet, last, last_end))
+        }
+        last = scan_question(mut r, packet, mut at)?
+        last_end = at
+    }
+    // A pointer can follow no question but the first, and no OPT unless that asked for the root.
+    if q < 2 && total != 0 && (total != 1 || r.root != 0 || !opt_at(packet, at)) {
+        r.table = table_for(list.len(packet))
+    }
+    let mut opt = false
+    let answers = own_records(mut r, packet, mut at, mut opt, (counts >> 32) & 65535, false)?
+    let authorities = own_records(mut r, packet, mut at, mut opt, (counts >> 16) & 65535, false)?
+    let additional = own_records(mut r, packet, mut at, mut opt, counts & 65535, true)?
+    if at != list.len(packet) {
+        return Error(Trailing)
+    }
+    if q != 0 {
+        list.push(mut questions, own_question(r, packet, last, last_end))
+    }
+    Ok(Message(
+        id: list.word_be(packet, 0),
+        flags: list.word_be(packet, 2),
+        questions: take questions,
+        answers: take answers,
+        authorities: take authorities,
+        additional: take additional,
+    ))
 }

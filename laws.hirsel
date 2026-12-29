@@ -197,6 +197,12 @@ fn extended_rcode_and_options() -> Result[(), String] {
         || wire.encode(m, true) != Ok(packet) {
         return Error("EDNS header or option")
     }
+    let mut root = wire.query(domain("."), 2, 0x1234)
+    list.push(mut root.additional, wire.edns(4096, 0, 0, list.new()))
+    let priming = hex("12340100000100000000000100000200010000291000000000000000")
+    if wire.encode(root, true) != Ok(clone(priming)) || wire.decode(priming) != Ok(root) {
+        return Error("root query with an OPT")
+    }
     list.push(mut m.additional, clone(opt))
     if wire.encode(m, true) != Error(InvalidOpt) {
         return Error("duplicate OPT")
@@ -505,6 +511,47 @@ fn multiple_questions_and_suffix_chain() -> Result[(), String] {
         || wire.decode(plain) != Ok(m) {
         return Error("nested suffix compression")
     }
+    // Offset 19 starts a name in the first packet and lies inside a label in the second.
+    let names = hex("000000000003000000000000016100000100010162c00c00010001c01300010001")
+    let _ = wire.read(mut reader, names) ?=> |_| "three questions"
+    let stale = hex("000000000002000000000000076578616d706c650000010001c01300010001")
+    let Error(BadName(Pointer)) = wire.read(mut reader, stale) else {
+        return Error("a name of the last packet")
+    }
+    // Each question points to the one before it, so the last takes as many jumps.
+    for jumps in 127u64 .. 129 {
+        let mut chain = hex("000000000001000000000000016100")
+        list.set_word_be::[u16](mut chain, 4, int.narrow(jumps + 1))
+        let mut last = 12u64
+        for _ in 0u64 .. jumps {
+            list.append(mut chain, b"\x00\x01\x00\x01")
+            let at = list.len(chain)
+            list.put_word_be::[u16](mut chain, 0xc000 | int.narrow(last))
+            last = at
+        }
+        list.append(mut chain, b"\x00\x01\x00\x01")
+        let got = wire.decode(chain)
+        if jumps == 127 && !result.is_ok(got)
+            || jumps == 128 && got != Error(BadName(PointerLimit)) {
+            return Error("\(jumps) pointers")
+        }
+    }
+    // Three labels of 63 and one of 61 make a name of 255 bytes.
+    for size in 61u8 .. 63 {
+        let mut wide = hex("000000000002000000000000")
+        for _ in 0u64 .. 3 {
+            list.push(mut wide, 63)
+            list.fill(mut wide, 63, 97)
+        }
+        list.append(mut wide, b"\x00\x00\x01\x00\x01")
+        list.push(mut wide, size)
+        list.fill(mut wide, int.widen(size), 98)
+        list.append(mut wide, b"\xc0\x0c\x00\x01\x00\x01")
+        let got = wire.decode(wide)
+        if size == 61 && !result.is_ok(got) || size == 62 && got != Error(BadName(NameLength)) {
+            return Error("a last label of \(size) bytes")
+        }
+    }
     Ok(())
 }
 
@@ -784,10 +831,10 @@ fn pointer_limit_and_variable_rdata() -> Result[(), String] {
             mut m.answers,
             answer(Opaque(kind: 65000, data: std.list.filled(offset - prefix, 0u8)), 60),
         )
-        for i in 0u64 .. 3 {
+        for owner in ["a.b.example.org", "a.b.example.org", "b.example.org"] {
             list.push(
                 mut m.additional,
-                wire.Record(owner: domain("a.b.example.org"), class: 1, ttl: 60, data: A(1)),
+                wire.Record(owner: domain(owner), class: 1, ttl: 60, data: A(1)),
             )
         }
         reference_packet(m)?
