@@ -57,8 +57,17 @@ fn verify_rr(take data: wire.Rdata, suffix: String) -> Result[(), String] {
     let mut m = reply()
     list.push(mut m.answers, answer(take data, 60))
     let fixture = one_rr(suffix)
-    if wire.encode(m, true) != Ok(clone(fixture)) || wire.decode(fixture) != Ok(m) {
+    if wire.encode(m, true) != Ok(clone(fixture)) || wire.decode(fixture) != Ok(clone(m)) {
         return Error(string.from(suffix))
+    }
+    let mut reader = wire.reader()
+    let packet = wire.read(mut reader, fixture) ?=> |_| "a refused answer"
+    let mut rows = wire.records(packet)
+    let Some(row) = wire.next_record(mut rows) else {
+        return Error("a lost answer")
+    }
+    if wire.materialize(row.data) != m.answers[0].data {
+        return Error("materialized \(suffix)")
     }
     for end in 0u64 .. list.len(fixture) {
         if let Ok(_) = wire.decode(list.slice(fixture, 0, end)) {
@@ -844,4 +853,63 @@ fn pointer_limit_and_variable_rdata() -> Result[(), String] {
         Caa(flags: 128, tag: b"issue", value: b"ca"),
         "010100010000003c0009800569737375656361",
     )
+}
+
+fn choose(q: wire.Request) -> Option[wire.Response] {
+    let index = if q.name_matches {
+        0u64
+    } else {
+        1
+    }
+    Some(wire.Response(flags: 0x8180, index))
+}
+
+// A reply is what encoding the decoded query with the answers gives. Only a whole query
+// with one question gets one, whatever its counts claim.
+@test
+fn replies_match_the_general_codec() -> Result[(), String] {
+    let known: List[wire.Record] = [answer(A(0x7f000001), 60), answer(Txt([b"x"]), 60)]
+    let sets = wire.prepare(domain("example.org"), [clone(known), list.new()]) ?=> |_| "answers"
+    let mut reader = wire.reader()
+    let mut writer = wire.writer()
+    let mut accepted = 0u64
+    for name in ["example.org", "EXAMPLE.org", "example.com", "a.example.org"] {
+        for tail in ["", "00", "0000010001", "00002904d0000000000000", "c00c00010001000000010000"] {
+            for counts in 0u64 .. 81 {
+                let mut packet = wire.encode(wire.query(domain(name), 1, 0x1234), true)
+                    ?=> |_| "query"
+                let mut rest = counts
+                for i in 0u64 .. 4 {
+                    list.set_word_be::[u16](mut packet, 4 + 2 * i, int.narrow(rest % 3))
+                    rest /= 3
+                }
+                list.append(mut packet, hex(tail))
+                let mut want: Bytes = list.new()
+                if let Ok(take m) = wire.decode(packet) {
+                    if list.len(m.questions) == 1 {
+                        let mut out = take m
+                        out.flags = 0x8180
+                        out.answers = if name == "example.org" || name == "EXAMPLE.org" {
+                            clone(known)
+                        } else {
+                            list.new()
+                        }
+                        out.authorities = list.new()
+                        out.additional = list.new()
+                        want = wire.encode(out, true) ?=> |_| "reply"
+                        accepted += 1
+                    }
+                }
+                let mut got: Bytes = list.new()
+                let sent = wire.respond(mut reader, mut writer, packet, mut got, sets, choose)
+                if sent != !list.is_empty(want) || got != want {
+                    return Error("\(name) with \(tail) and counts \(counts)")
+                }
+            }
+        }
+    }
+    if accepted == 0 {
+        return Error("no accepted query")
+    }
+    Ok(())
 }
