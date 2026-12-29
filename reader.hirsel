@@ -1,10 +1,11 @@
 /// Packet-local pointer targets. Reuse across reads. Returned views borrow only the input.
 pub opaque type Reader {
-    table: List[u64],
+    table: Inline[u64, 32],
+    marks: List[u64],
     words: u64,
     seen: u64,
+    pending: u64,
     previous: u64,
-    root: u64,
     literal: bool,
     first_end: u64,
     records_at: u64,
@@ -22,17 +23,17 @@ type Row: plain {
     rest: u64,
 }
 
-// The table holds NAMES entries of checked names, then a pair of words for each
-// 64 bytes a pointer can reach: the labels that start there and the opaque RDATA.
-const NAMES: u64 = 32
-
-fn reader_of(take table: List[u64]) -> Reader noalloc {
+// The table holds checked names by the low bits of their start, seen says which slots are set
+// and pending which of those names have labels that are not marked yet. The marks are a pair of
+// words for each 64 bytes a pointer can reach: the labels that start there and the opaque RDATA.
+fn reader_of(take marks: List[u64]) -> Reader noalloc {
     Reader(
-        table: take table,
+        table: [0; 32],
+        marks: take marks,
         words: 0,
         seen: 0,
+        pending: 0,
         previous: 0,
-        root: 0,
         literal: false,
         first_end: 0,
         records_at: 0,
@@ -41,12 +42,12 @@ fn reader_of(take table: List[u64]) -> Reader noalloc {
     )
 }
 
-fn table_for(n: u64) -> List[u64] {
-    std.list.filled(NAMES + 2 * ((std.order.min(n, 16384) + 63) >> 6), 0u64)
+fn marks_for(n: u64) -> List[u64] {
+    std.list.filled(2 * ((std.order.min(n, 16384) + 63) >> 6), 0u64)
 }
 
 pub fn reader() -> Reader {
-    reader_of(table_for(16384))
+    reader_of(marks_for(16384))
 }
 
 // A checked name in one word: where it starts, its first labels, its expanded size and jumps.
@@ -70,7 +71,7 @@ fn jumps_of(e: u64) -> u64 noalloc {
     e & 255
 }
 
-fn known_name(table: List[u64], seen: u64, at: u64) -> u64 noalloc {
+fn known_name(table: Inline[u64, 32], seen: u64, at: u64) -> u64 noalloc {
     if ((seen >> (at & 31)) & 1) != 0 {
         let e = table[at & 31]
         if e >> 48 == at {
@@ -78,14 +79,6 @@ fn known_name(table: List[u64], seen: u64, at: u64) -> u64 noalloc {
         }
     }
     0
-}
-
-fn keep_name(mut r: Reader, e: u64) noalloc {
-    let at = e >> 48
-    if at < 16384 {
-        r.table[at & 31] = e
-        r.seen |= 1u64 << (at & 31)
-    }
 }
 
 pub type Header: plain {
@@ -137,8 +130,8 @@ pub scoped type RecordView {
 
 fn reach(mut r: Reader, i: u64) noalloc {
     while r.words <= i {
-        r.table[NAMES + 2 * r.words] = 0
-        r.table[NAMES + 2 * r.words + 1] = 0
+        r.marks[2 * r.words] = 0
+        r.marks[2 * r.words + 1] = 0
         r.words += 1
     }
 }
@@ -149,7 +142,7 @@ fn mark(mut r: Reader, at: u64) noalloc {
         if r.words <= i {
             reach(mut r, i)
         }
-        r.table[NAMES + 2 * i] |= 1u64 << (at & 63)
+        r.marks[2 * i] |= 1u64 << (at & 63)
     }
 }
 
@@ -159,7 +152,7 @@ fn register(mut r: Reader, start: u64, end: u64) noalloc {
     if start < 16384 && start < end {
         let i = start >> 6
         reach(mut r, i)
-        r.table[NAMES + 2 * i + 1] |= 1u64 << (start & 63)
+        r.marks[2 * i + 1] |= 1u64 << (start & 63)
         r.live[i >> 6] |= 1u64 << (i & 63)
     }
 }
@@ -172,10 +165,10 @@ fn bound(r: Reader, m: Bytes, target: u64, start: u64) -> u64 noalloc {
     let mut i = target >> 6
     let mut starts = 0u64
     if i < r.words {
-        if ((r.table[NAMES + 2 * i] >> (target & 63)) & 1) != 0 {
+        if ((r.marks[2 * i] >> (target & 63)) & 1) != 0 {
             return start
         }
-        starts = r.table[NAMES + 2 * i + 1] & (0xffffffffffffffffu64 >> (63 - (target & 63)))
+        starts = r.marks[2 * i + 1] & (0xffffffffffffffffu64 >> (63 - (target & 63)))
     }
     if starts == 0 {
         let mut group = i >> 6
@@ -188,7 +181,7 @@ fn bound(r: Reader, m: Bytes, target: u64, start: u64) -> u64 noalloc {
             words = r.live[group]
         }
         i = group * 64 + top_bit(words)
-        starts = r.table[NAMES + 2 * i + 1]
+        starts = r.marks[2 * i + 1]
     }
     let data = i * 64 + top_bit(starts)
     let end = data + int.widen(list.word_be::[u16](m, data - 2))
@@ -199,25 +192,39 @@ fn bound(r: Reader, m: Bytes, target: u64, start: u64) -> u64 noalloc {
     }
 }
 
-// Most packets name one thing, so its labels become targets when the next name needs them.
-fn settle(mut r: Reader, m: Bytes) noalloc {
-    let e = r.previous
-    if e != 0 {
-        let start = e >> 48
-        mark(mut r, start)
-        if first_of(e) == start {
-            let mut pos = start
-            while pos != stop_of(e) {
-                pos += 1 + int.widen(m[pos])
-                mark(mut r, pos)
-            }
+// Remember a checked name in its slot. The labels of the name it replaces become targets,
+// and so do its own when they are not yet.
+fn keep_name(mut r: Reader, m: Bytes, e: u64, fresh: u64) noalloc {
+    let at = e >> 48
+    if at < 16384 {
+        let slot = at & 31
+        if ((r.pending >> slot) & 1) != 0 {
+            mark_name(mut r, m, r.table[slot])
         }
-        keep_name(mut r, e)
-        r.previous = 0
+        r.table[slot] = e
+        r.seen |= 1u64 << slot
+        r.pending |= fresh << slot
     }
-    if r.root != 0 {
-        mark(mut r, r.root)
-        r.root = 0
+}
+
+fn mark_name(mut r: Reader, m: Bytes, e: u64) noalloc {
+    let start = e >> 48
+    mark(mut r, start)
+    if first_of(e) == start {
+        let mut pos = start
+        while pos != stop_of(e) {
+            pos += 1 + int.widen(m[pos])
+            mark(mut r, pos)
+        }
+    }
+}
+
+// Most pointers go to a remembered name, so labels become targets when one does not.
+fn settle(mut r: Reader, m: Bytes) noalloc {
+    while r.pending != 0 {
+        let slot: u64 = int.widen(int.trailing_zeros(r.pending))
+        r.pending &= r.pending - 1
+        mark_name(mut r, m, r.table[slot])
     }
 }
 
@@ -246,6 +253,7 @@ fn follow(
             jumps += jumps_of(e)
             break
         }
+        settle(mut r, m)
         let limit = bound(r, m, next, start)
         if limit == 0 {
             return Error(Pointer)
@@ -255,8 +263,28 @@ fn follow(
         }
         start = next
         let mut pos = start
-        let pointed = labels_end(m, mut pos, limit, size)?
-        size += pos - start
+        let mut pointed = false
+        loop {
+            if pos >= limit {
+                return Error(Short)
+            }
+            let length: u64 = int.widen(m[pos])
+            if length == 0 || length >= 192 {
+                pointed = length != 0
+                break
+            }
+            if length > 63 {
+                return Error(Label)
+            }
+            pos += length + 1
+            size += length + 1
+            if pos > limit {
+                return Error(Short)
+            }
+            if size >= 255 {
+                return Error(NameLength)
+            }
+        }
         if stop == 0 && (pos != start || !pointed) {
             lo = start
             stop = pos
@@ -275,39 +303,8 @@ fn follow(
         jumps += 1
     }
     let e = entry(target, lo, stop, size - prefix, jumps)
-    keep_name(mut r, e)
+    keep_name(mut r, m, e, 0)
     Ok(e)
-}
-
-// Check labels up to a root or a pointer. True for a pointer.
-fn labels_end(
-    m: Bytes,
-    mut at: u64,
-    limit: u64,
-    prefix: u64,
-) -> Result[bool, std.dns.NameError] noalloc {
-    let start = at
-    let mut pos = at
-    loop {
-        if pos >= limit {
-            return Error(Short)
-        }
-        let size: u64 = int.widen(m[pos])
-        if size == 0 || size >= 192 {
-            at = pos
-            return Ok(size != 0)
-        }
-        if size > 63 {
-            return Error(Label)
-        }
-        pos += size + 1
-        if pos > limit {
-            return Error(Short)
-        }
-        if prefix + (pos - start) >= 255 {
-            return Error(NameLength)
-        }
-    }
 }
 
 fn scan_name(
@@ -318,17 +315,32 @@ fn scan_name(
     compress: bool,
 ) -> Result[u64, std.dns.NameError] noalloc {
     let start = at
-    if start < end && m[start] == 0 {
-        if r.root != 0 {
-            mark(mut r, r.root)
-        }
-        r.root = start
-        at = start + 1
-        return Ok(entry(start, start, start, 1, 0))
+    if r.previous != 0 {
+        keep_name(mut r, m, r.previous, 1)
     }
-    settle(mut r, m)
     let mut pos = start
-    if !labels_end(m, mut pos, end, 0)? {
+    let mut pointed = false
+    loop {
+        if pos >= end {
+            return Error(Short)
+        }
+        let size: u64 = int.widen(m[pos])
+        if size == 0 || size >= 192 {
+            pointed = size != 0
+            break
+        }
+        if size > 63 {
+            return Error(Label)
+        }
+        pos += size + 1
+        if pos > end {
+            return Error(Short)
+        }
+        if pos - start >= 255 {
+            return Error(NameLength)
+        }
+    }
+    if !pointed {
         at = pos + 1
         r.previous = entry(start, start, pos, at - start, 0)
         return Ok(r.previous)
@@ -406,7 +418,7 @@ pub fn matches(n: NameView, known: std.dns.Name) -> bool noalloc {
     }
 }
 
-fn expand(table: List[u64], seen: u64, m: Bytes, from: u64, stop: u64, mut out: Bytes) {
+fn expand(table: Inline[u64, 32], seen: u64, m: Bytes, from: u64, stop: u64, mut out: Bytes) {
     let mut lo = from
     let mut hi = stop
     while m[hi] != 0 {
@@ -424,7 +436,7 @@ fn expand(table: List[u64], seen: u64, m: Bytes, from: u64, stop: u64, mut out: 
 }
 
 pub fn copy_name(n: NameView, mut out: Bytes) {
-    expand([], 0, n.input, n.start, n.stop, mut out)
+    expand([0; 32], 0, n.input, n.start, n.stop, mut out)
 }
 
 // The entry of a name in a packet that was read before.
@@ -439,7 +451,7 @@ fn measure(n: NameView) -> u64 noalloc {
     entry(n.start, n.start, n.stop, size, 0)
 }
 
-fn own_entry(table: List[u64], seen: u64, m: Bytes, e: u64) -> std.dns.Name {
+fn own_entry(table: Inline[u64, 32], seen: u64, m: Bytes, e: u64) -> std.dns.Name {
     let lo = first_of(e)
     let hi = stop_of(e)
     if m[hi] == 0 {
@@ -451,7 +463,11 @@ fn own_entry(table: List[u64], seen: u64, m: Bytes, e: u64) -> std.dns.Name {
 }
 
 fn own_name(n: NameView) -> std.dns.Name {
-    own_entry([], 0, n.input, measure(n))
+    own_entry([0; 32], 0, n.input, measure(n))
+}
+
+fn records_in(counts: u64) -> u64 noalloc {
+    ((counts >> 32) & 65535) + ((counts >> 16) & 65535) + (counts & 65535)
 }
 
 // Check the size and the counts and return the counts.
@@ -464,8 +480,7 @@ fn counts_of(packet: Bytes) -> Result[u64, Error] noalloc {
         return Error(Short)
     }
     let counts: u64 = list.word_be(packet, 4)
-    let total = ((counts >> 32) & 65535) + ((counts >> 16) & 65535) + (counts & 65535)
-    if 5 * (counts >> 48) + 11 * total > n - 12 {
+    if 5 * (counts >> 48) + 11 * records_in(counts) > n - 12 {
         return Error(Counts)
     }
     Ok(counts)
@@ -473,33 +488,24 @@ fn counts_of(packet: Bytes) -> Result[u64, Error] noalloc {
 
 fn forget(mut r: Reader) noalloc {
     r.previous = 0
-    r.root = 0
     r.seen = 0
+    r.pending = 0
     r.words = 0
     r.live = [0; 4]
+    r.literal = false
+    r.first_end = 0
 }
 
-fn scan_question(mut r: Reader, packet: Bytes, mut at: u64) -> Result[u64, Error] noalloc {
-    let n = list.len(packet)
-    let name = scan_name(mut r, packet, mut at, n, true) ?=> BadName
-    if n - at < 4 {
-        return Error(Short)
-    }
-    at += 4
-    Ok(name)
-}
-
+// Check a record after its owner, which starts at from.
 fn scan_record(
     mut r: Reader,
     packet: Bytes,
+    from: u64,
     mut at: u64,
     mut opt: bool,
     additional: bool,
 ) -> Result[(), Error] noalloc {
     let n = list.len(packet)
-    let from = at
-    let name = scan_name(mut r, packet, mut at, n, true) ?=> BadName
-    r.row.owner = name
     if n - at < 10 {
         return Error(Short)
     }
@@ -537,33 +543,38 @@ fn scan(mut r: Reader, packet: Bytes, known: Bytes) -> Result[(), Error] noalloc
     }
     let counts = counts_of(packet)?
     let q = counts >> 48
-    let ar = counts & 65535
-    let total = ((counts >> 32) & 65535) + ((counts >> 16) & 65535) + ar
+    let total = records_in(counts)
+    let plain = total - (counts & 65535)
     let mut at = 12u64
-    r.first_end = 0
-    r.literal = q != 0 && size != 0 && size <= n - 12 && list.slice(packet, 12, 12 + size) == known
-    if r.literal {
-        at += size
+    forget(mut r)
+    if q != 0 {
+        if size != 0 && size <= n - 12 && list.slice(packet, 12, 12 + size) == known {
+            r.literal = true
+            at += size
+            r.previous = entry(12, 12, 11 + size, size, 0)
+        } else {
+            let _ = scan_name(mut r, packet, mut at, n, true) ?=> BadName
+        }
         if n - at < 4 {
             return Error(Short)
         }
         r.first_end = at
         at += 4
-    }
-    forget(mut r)
-    if r.literal {
-        r.previous = entry(12, 12, 11 + size, size, 0)
-    } else if q != 0 {
-        let _ = scan_question(mut r, packet, mut at)?
-        r.first_end = at - 4
-    }
-    for _ in 1u64 .. q {
-        let _ = scan_question(mut r, packet, mut at)?
+        for _ in 1u64 .. q {
+            let _ = scan_name(mut r, packet, mut at, n, true) ?=> BadName
+            if n - at < 4 {
+                return Error(Short)
+            }
+            at += 4
+        }
     }
     r.records_at = at
     let mut opt = false
     for i in 0u64 .. total {
-        scan_record(mut r, packet, mut at, mut opt, i >= total - ar)?
+        let from = at
+        let name = scan_name(mut r, packet, mut at, n, true) ?=> BadName
+        r.row.owner = name
+        scan_record(mut r, packet, from, mut at, mut opt, i >= plain)?
     }
     if at != n {
         return Error(Trailing)
@@ -610,12 +621,12 @@ pub fn next_question(mut q: Questions) -> Option[QuestionView] in q noalloc {
     if start == q.end {
         return None
     }
-    let stop = if start == 12 {
-        q.first_end - 1
-    } else {
-        name_stop(q.input, start)
+    let mut end = q.first_end
+    let mut stop = end - 1
+    if start != 12 {
+        stop = name_stop(q.input, start)
+        end = past(q.input, stop)
     }
-    let end = past(q.input, stop)
     q.at = end + 4
     let meta: u32 = list.word_be(q.input, end)
     Some(QuestionView(
@@ -686,7 +697,10 @@ fn own_records(
 ) -> Result[List[Record], Error] {
     let mut records: List[Record] = list.new()
     for i in 0u64 .. count {
-        scan_record(mut r, packet, mut at, mut opt, additional)?
+        let from = at
+        let name = scan_name(mut r, packet, mut at, list.len(packet), true) ?=> BadName
+        r.row.owner = name
+        scan_record(mut r, packet, from, mut at, mut opt, additional)?
         if i == 0 {
             list.reserve(mut records, count)
         }
@@ -722,7 +736,7 @@ pub fn decode(packet: Bytes) -> Result[Message, Error] {
     let mut r = reader_of([])
     let counts = counts_of(packet)?
     let q = counts >> 48
-    let total = ((counts >> 32) & 65535) + ((counts >> 16) & 65535) + (counts & 65535)
+    let total = records_in(counts)
     let mut at = 12u64
     let mut questions: List[Question] = list.new()
     let mut last = 0u64
@@ -730,17 +744,21 @@ pub fn decode(packet: Bytes) -> Result[Message, Error] {
     for i in 0u64 .. q {
         if i > 0 {
             if i == 1 {
-                r.table = table_for(list.len(packet))
+                r.marks = marks_for(list.len(packet))
                 list.reserve(mut questions, q)
             }
             list.push(mut questions, own_question(r, packet, last, last_end))
         }
-        last = scan_question(mut r, packet, mut at)?
+        last = scan_name(mut r, packet, mut at, list.len(packet), true) ?=> BadName
+        if list.len(packet) - at < 4 {
+            return Error(Short)
+        }
+        at += 4
         last_end = at
     }
-    // A pointer can follow no question but the first, and no OPT unless that asked for the root.
-    if q < 2 && total != 0 && (total != 1 || r.root != 0 || !opt_at(packet, at)) {
-        r.table = table_for(list.len(packet))
+    // Labels are marked only for a third name or a pointer, and an OPT has neither.
+    if q < 2 && total != 0 && (total != 1 || !opt_at(packet, at)) {
+        r.marks = marks_for(list.len(packet))
     }
     let mut opt = false
     let answers = own_records(mut r, packet, mut at, mut opt, (counts >> 32) & 65535, false)?

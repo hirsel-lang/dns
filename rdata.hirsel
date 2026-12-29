@@ -341,11 +341,11 @@ pub fn materialize(d: DataView) -> Rdata {
             names.second = measure(n)
         }
     }
-    own_data([], 0, d.input, d.kind, d.class, names, d.end)
+    own_data([0; 32], 0, d.input, d.kind, d.class, names, d.end)
 }
 
 fn own_data(
-    table: List[u64],
+    table: Inline[u64, 32],
     seen: u64,
     m: Bytes,
     code: u16,
