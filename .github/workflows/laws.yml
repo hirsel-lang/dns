@@ -20,8 +20,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-4f231391
-      seed-sha256: 2d0086899d30a07aa77e17df15362ae5a5f3e9dd6b9441f4aaa0bdb31fee7f71
+      seed: bootstrap-de549aea
+      seed-sha256: f5fd260944fcc4983cb5f7dc2e37b1dd50940adbcf2d210cf785aa9cec512a1c
       required: |-
         hirsel.ai/dns@1/laws/addresses_aliases_mail_service_and_text
         hirsel.ai/dns@1/laws/bad_service_parameters
