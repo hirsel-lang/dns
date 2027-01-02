@@ -14,6 +14,18 @@ pub type Response: send {
     body: Bytes
 }
 
+const GET_PREFIX_LEN: u64 = 5
+
+const MAX_GET_QUERY: u64 = GET_PREFIX_LEN + (std.dns.MAX_MESSAGE * 4 + 2) / 3
+
+fn base64url_len(raw_len: u64) -> u64 noalloc {
+    (raw_len * 4 + 2) / 3
+}
+
+fn base64url_decoded_cap(encoded_len: u64) -> u64 noalloc {
+    (encoded_len * 3) >> 2
+}
+
 pub fn content_type() -> Bytes {
     b"application/dns-message"
 }
@@ -36,7 +48,7 @@ pub fn post(query: wire.Message) -> Result[Bytes, Error] {
 
 pub fn get(query: wire.Message) -> Result[String, Error] {
     let packet = post(query)?
-    let mut out = string.with_capacity(5 + (list.len(packet) * 4 + 2) / 3)
+    let mut out = string.with_capacity(GET_PREFIX_LEN + base64url_len(list.len(packet)))
     std.doh.append_get(packet, mut out)
     Ok(take out)
 }
@@ -58,11 +70,11 @@ pub fn parse_post(media: Bytes, body: Bytes) -> Result[wire.Message, Error] {
 pub fn parse_get(query: String) -> Result[wire.Message, Error] {
     let b = string.as_bytes(query)
     let n = list.len(b)
-    if n > 87385 || !std.list.starts_with(b, b"?dns=") || n == 5 {
+    if n > MAX_GET_QUERY || !std.list.starts_with(b, b"?dns=") || n == GET_PREFIX_LEN {
         return Error(Parameter)
     }
-    let mut packet: Bytes = list.with_capacity(((n - 5) * 3) >> 2)
-    if !std.base64.decode_url(mut packet, list.slice(b, 5, n), false) {
+    let mut packet: Bytes = list.with_capacity(base64url_decoded_cap(n - GET_PREFIX_LEN))
+    if !std.base64.decode_url(mut packet, list.slice(b, GET_PREFIX_LEN, n), false) {
         return Error(Parameter)
     }
     request(packet)

@@ -913,3 +913,57 @@ fn replies_match_the_general_codec() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+fn doh_get_length_boundaries() -> Result[(), String] {
+    // 65535 raw bytes base64url-encodes to 87380 bytes; with "?dns=" that is 87385 bytes.
+    let mut max_query = wire.query(domain("example.org"), 1, 0x1234)
+    let base_len = list.len(result.unwrap(wire.encode(max_query, true)))
+    let pad_needed = std.dns.MAX_MESSAGE - base_len - 12
+    list.push(
+        mut max_query.additional,
+        wire.Record(
+            owner: domain("example.org"),
+            class: 1,
+            ttl: 0,
+            data: Opaque(kind: 65000, data: std.list.filled(pad_needed, 0x5au8)),
+        ),
+    )
+    let wire_bytes = wire.encode(max_query, true) ?=> |_| "encode 65535-byte query"
+    if list.len(wire_bytes) != std.dns.MAX_MESSAGE {
+        return Error("expected 65535-byte query, got \(list.len(wire_bytes))")
+    }
+    let url_87385 = doh.get(max_query) ?=> |_| "doh.get 65535-byte query"
+    if string.byte_len(url_87385) != 87385 {
+        return Error("expected 87385-byte GET query, got \(string.byte_len(url_87385))")
+    }
+    if doh.parse_get(url_87385) != Ok(take max_query) {
+        return Error("87385-byte GET query did not round-trip")
+    }
+    // 87386 bytes (one over MAX_GET_QUERY) must be rejected as Parameter before decoding.
+    let mut over_bytes: Bytes = b"?dns="
+    list.fill(mut over_bytes, 87381, b'A')
+    let over = result.unwrap(string.from_utf8(take over_bytes))
+    if string.byte_len(over) != 87386 || doh.parse_get(over) != Error(Parameter) {
+        return Error("87386-byte GET query not rejected as Parameter")
+    }
+    Ok(())
+}
+
+@test
+fn suffix_table_duplicate_owner_resize() -> Result[(), String] {
+    let mut m = reply()
+    // Interleave repeated duplicate owners with enough distinct multi-label owners to trigger
+    // multiple suffix-table resizes (32 -> 64 -> 128 -> 256).
+    for i in 0u64 .. 80 {
+        let dup = domain("dup.service.example.org")
+        list.push(mut m.answers, wire.Record(owner: clone(dup), class: 1, ttl: 30, data: A(1)))
+        let uniq = domain("n\(i).s\(i % 7).zone\(i % 5).example.org")
+        list.push(
+            mut m.answers,
+            wire.Record(owner: clone(uniq), class: 1, ttl: 30, data: Cname(take dup)),
+        )
+        list.push(mut m.additional, wire.Record(owner: take uniq, class: 1, ttl: 30, data: A(2)))
+    }
+    reference_packet(m)
+}

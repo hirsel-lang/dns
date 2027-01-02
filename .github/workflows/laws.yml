@@ -40,7 +40,9 @@ jobs:
         hirsel.ai/dns@1/laws/soa_and_negative_cache
         hirsel.ai/dns@1/laws/suffix_table_matches_first_occurrence_map
         hirsel.ai/dns@1/laws/svcb_and_https_parameters
-      floors: '{".":17}'
+        hirsel.ai/dns@1/laws/doh_get_length_boundaries
+        hirsel.ai/dns@1/laws/suffix_table_duplicate_owner_resize
+      floors: '{".":19}'
       corpus: |-
         . --exact hirsel.ai/dns@1/laws/rfc9460_service_binding_vectors
       corpus-required: |-

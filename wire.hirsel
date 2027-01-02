@@ -163,7 +163,23 @@ fn insert(mut table: List[Suffix], entry: Suffix) {
     table[slot] = entry
 }
 
-fn remember(mut w: Writer, labels: Bytes, base: u64, stop: u64) {
+fn insert_unique(mut table: List[Suffix], packet: Bytes, entry: Suffix, labels: Bytes) -> bool {
+    let mask = list.len(table) - 1
+    let mut slot: u64 = int.widen(entry.hash) & mask
+    while table[slot].offset != 0 {
+        let existing = table[slot]
+        if existing.hash == entry.hash
+            && existing.length == entry.length
+            && same_suffix(packet, int.widen(existing.offset), labels) {
+            return false
+        }
+        slot = (slot + 1) & mask
+    }
+    table[slot] = entry
+    true
+}
+
+fn remember(mut w: Writer, packet: Bytes, labels: Bytes, base: u64, stop: u64) {
     let total = list.len(labels)
     let mut at = 0u64
     while at < stop && base + at < 16384 {
@@ -179,12 +195,16 @@ fn remember(mut w: Writer, labels: Bytes, base: u64, stop: u64) {
             }
             w.suffixes = take larger
         }
-        let hash = crc32c.update(0, list.slice(labels, at, total))
-        insert(
+        let suffix = list.slice(labels, at, total)
+        let hash = crc32c.update(0, suffix)
+        if insert_unique(
             mut w.suffixes,
+            packet,
             Suffix(hash, length: int.narrow(total - at), offset: int.narrow(base + at)),
-        )
-        w.used += 1
+            suffix,
+        ) {
+            w.used += 1
+        }
         at += 1 + int.widen(labels[at])
     }
 }
@@ -194,11 +214,11 @@ fn index_names(mut w: Writer, packet: Bytes) {
     list.fill(mut w.suffixes, 32, Suffix(hash: 0, length: 0, offset: 0))
     let first = w.first
     let length = w.length
-    remember(mut w, list.slice(packet, first, first + length), first, length - 1)
+    remember(mut w, packet, list.slice(packet, first, first + length), first, length - 1)
     let name = name_at(packet, w.second)
     let labels = own_name(name)
     let second = w.second
-    remember(mut w, labels.wire, second, name.stop - second)
+    remember(mut w, packet, labels.wire, second, name.stop - second)
 }
 
 fn same_suffix(m: Bytes, start: u64, labels: Bytes) -> bool noalloc {
@@ -296,7 +316,7 @@ fn put_labels(mut w: Writer, mut out: Bytes, labels: Bytes) {
             }
             stop += 1 + int.widen(labels[stop])
         }
-        remember(mut w, labels, base, stop)
+        remember(mut w, packet, labels, base, stop)
     }
     if offset == 0 {
         list.append(mut out, labels)
